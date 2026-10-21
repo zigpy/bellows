@@ -10,6 +10,7 @@ import logging
 from logging import LogRecord
 from logging.handlers import QueueHandler
 import multiprocessing
+import os
 import pickle
 import socket
 import struct
@@ -30,6 +31,10 @@ ACKLESS_MODE = "protocol"
 # URL schemes served by an ESPHome serial proxy, which is the only transport that can take
 # the acknowledging off our hands
 ESPHOME_SCHEMES = frozenset({"esphome", "esphome-hass"})
+
+# Favors the worker when the application's collector or anything else saturates the
+# CPUs, so an ACK is not late for lack of a time slice. Needs `CAP_SYS_NICE` or root.
+WORKER_NICE = -10
 
 # The worker process copies these loggers' effective levels from the application when it
 # starts, and forwards every record that passes them
@@ -430,8 +435,17 @@ async def _run_worker(
         await writer.wait_closed()
 
 
+def _raise_priority() -> None:
+    try:
+        os.nice(WORKER_NICE)
+    except PermissionError:
+        # Unprivileged containers refuse it; the worker then runs at normal priority
+        LOGGER.debug("Not permitted to raise the worker's priority")
+
+
 def _worker_main(sock: socket.socket, *args) -> None:
     """Entry point in the worker process."""
+    _raise_priority()
     asyncio.run(_run_worker(sock, *args))
 
 
