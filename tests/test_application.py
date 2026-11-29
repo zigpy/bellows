@@ -1370,7 +1370,37 @@ async def test_send_packet_unicast_extended_timeout_with_acks(app, ieee, packet)
 
     # With APS ACK, we do not use extended timeouts
     assert app._ezsp._protocol.set_extended_timeout.mock_calls == [
-        call(nwk=packet.dst.address, ieee=ieee, extended_timeout=False)
+        call(nwk=packet.dst.address, ieee=ieee, extended_timeout=False, sleepy=True)
+    ]
+
+
+async def test_send_packet_unicast_extended_timeout_router(app, ieee, packet):
+    app.add_device(nwk=packet.dst.address, ieee=ieee)
+
+    asyncio.get_running_loop().call_later(
+        0.1,
+        app.ezsp_callback_handler,
+        "incomingRouteRecordHandler",
+        {
+            "source": packet.dst.address,
+            "sourceEui": ieee,
+            "lastHopLqi": 123,
+            "lastHopRssi": -60,
+            "relayList": [0x1234],
+        }.values(),
+    )
+
+    await _test_send_packet_unicast(
+        app,
+        packet.replace(
+            extended_timeout=False,
+            tx_options=zigpy.types.TransmitOptions.ACK,
+        ),
+    )
+
+    # zigpy does not extend the timeout of routers, they are not sleepy
+    assert app._ezsp._protocol.set_extended_timeout.mock_calls == [
+        call(nwk=packet.dst.address, ieee=ieee, extended_timeout=False, sleepy=False)
     ]
 
 
@@ -1401,7 +1431,7 @@ async def test_send_packet_unicast_extended_timeout_without_acks(app, ieee, pack
 
     # Without APS ACKs, we can
     assert app._ezsp._protocol.set_extended_timeout.mock_calls == [
-        call(nwk=packet.dst.address, ieee=ieee, extended_timeout=True)
+        call(nwk=packet.dst.address, ieee=ieee, extended_timeout=True, sleepy=True)
     ]
 
 

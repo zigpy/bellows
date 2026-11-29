@@ -1299,6 +1299,9 @@ class ControllerApplication(zigpy.application.ControllerApplication):
                                     nwk=device.nwk,
                                     ieee=device.ieee,
                                     extended_timeout=extended_timeout,
+                                    # zigpy extends the timeout of end devices and
+                                    # devices without a node descriptor
+                                    sleepy=packet.extended_timeout,
                                 )
 
                             if packet.source_route is not None:

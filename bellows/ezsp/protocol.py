@@ -416,7 +416,12 @@ class ProtocolHandler(abc.ABC):
 
     @abc.abstractmethod
     async def set_extended_timeout(
-        self, nwk: t.NWK, ieee: t.EUI64, extended_timeout: bool = True
+        self,
+        nwk: t.NWK,
+        ieee: t.EUI64,
+        extended_timeout: bool = True,
+        *,
+        sleepy: bool = True,
     ) -> None:
         raise NotImplementedError()
 

@@ -815,15 +815,19 @@ async def test_set_extended_timeout_cached(ezsp_f) -> None:
     )
     ezsp_f.setExtendedTimeout.return_value = (t.sl_Status.OK,)
 
-    for extended_timeout in (True, True, False, False):
+    for extended_timeout in (True, True, False, False, True):
         await ezsp_f.set_extended_timeout(
             nwk=0x1234, ieee=ieee, extended_timeout=extended_timeout
         )
 
+    # The stack may set the flag of a sleepy node on its own, so clearing it is
+    # written every time
     assert len(ezsp_f.getExtendedTimeout.mock_calls) == 1
     assert len(ezsp_f.replaceAddressTableEntry.mock_calls) == 1
     assert ezsp_f.setExtendedTimeout.mock_calls == [
-        call(remoteEui64=ieee, extendedTimeout=False)
+        call(remoteEui64=ieee, extendedTimeout=False),
+        call(remoteEui64=ieee, extendedTimeout=False),
+        call(remoteEui64=ieee, extendedTimeout=True),
     ]
 
 
