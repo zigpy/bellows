@@ -268,7 +268,9 @@ class EZSPv4(protocol.ProtocolHandler):
         if extended_timeout and ieee not in self._address_table_entries.values():
             # Outside an address table entry bellows wrote, the flag can come from the
             # child table or the trust center address cache, both of which the stack
-            # changes on its own
+            # changes on its own. In bellows' own entry the stack clears it only for a
+            # node that announces itself or joins as not sleepy, which then doesn't
+            # need longer retries.
             return
 
         if not extended_timeout and sleepy:
@@ -288,7 +290,7 @@ class EZSPv4(protocol.ProtocolHandler):
         *,
         sleepy: bool = True,
     ) -> None:
-        # Skip the round-trips when the flag is known to be set already. An unset flag
+        # Skip the round-trips when the flag was last set to this value. An unset flag
         # is only trusted for nodes that are not sleepy, see `_cache_extended_timeout`.
         if self._extended_timeouts.get(ieee) == extended_timeout and (
             extended_timeout or not sleepy
