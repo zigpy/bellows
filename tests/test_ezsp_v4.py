@@ -910,6 +910,64 @@ async def test_forget_extended_timeouts(ezsp_f) -> None:
     assert len(ezsp_f.replaceAddressTableEntry.mock_calls) == 1
 
 
+async def test_forget_extended_timeouts_during_replace(ezsp_f) -> None:
+    """An entry written while the caches are forgotten is not recorded."""
+    _mock_no_entry(ezsp_f)
+    entry = ezsp_f.replaceAddressTableEntry.return_value
+
+    async def replace(**kwargs):
+        # E.g. a network change while the response is awaited
+        ezsp_f.forget_extended_timeouts()
+        return entry
+
+    ezsp_f.replaceAddressTableEntry.side_effect = replace
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    assert ezsp_f._address_table_entries == {}
+    assert ezsp_f._extended_timeouts == {}
+
+    # The flag is read again
+    ezsp_f.replaceAddressTableEntry.side_effect = None
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 2
+    assert ezsp_f._extended_timeouts == {IEEE_A: True}
+
+
+async def test_forget_extended_timeouts_during_own_entry_write(ezsp_f) -> None:
+    """A flag written while the caches are forgotten is not cached."""
+    _mock_no_entry(ezsp_f)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    async def set_extended_timeout(**kwargs):
+        ezsp_f.forget_extended_timeouts()
+        return ()
+
+    ezsp_f.setExtendedTimeout.side_effect = set_extended_timeout
+    await ezsp_f.set_extended_timeout(
+        nwk=0x1234, ieee=IEEE_A, extended_timeout=False, sleepy=False
+    )
+
+    assert ezsp_f._address_table_entries == {}
+    assert ezsp_f._extended_timeouts == {}
+
+
+async def test_forget_extended_timeouts_during_read(ezsp_f) -> None:
+    """A flag read while the caches are forgotten is not cached."""
+    _mock_no_entry(ezsp_f)
+
+    async def get_extended_timeout(**kwargs):
+        ezsp_f.forget_extended_timeouts()
+        return (t.Bool.false,)
+
+    ezsp_f.getExtendedTimeout.side_effect = get_extended_timeout
+    await ezsp_f.set_extended_timeout(
+        nwk=0x1234, ieee=IEEE_A, extended_timeout=False, sleepy=False
+    )
+
+    assert ezsp_f._extended_timeouts == {}
+
+
 async def test_send_concurrency(ezsp_f, caplog) -> None:
     async def send_data(data: bytes) -> None:
         await asyncio.sleep(0.1)

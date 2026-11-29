@@ -1375,7 +1375,8 @@ async def test_send_packet_unicast_extended_timeout_with_acks(app, ieee, packet)
 
 
 async def test_send_packet_unicast_extended_timeout_router(app, ieee, packet):
-    app.add_device(nwk=packet.dst.address, ieee=ieee)
+    dev = app.add_device(nwk=packet.dst.address, ieee=ieee)
+    dev.node_desc = zdo_t.NodeDescriptor(logical_type=zdo_t.LogicalType.Router)
 
     asyncio.get_running_loop().call_later(
         0.1,
@@ -1401,6 +1402,39 @@ async def test_send_packet_unicast_extended_timeout_router(app, ieee, packet):
     # zigpy does not extend the timeout of routers, they are not sleepy
     assert app._ezsp._protocol.set_extended_timeout.mock_calls == [
         call(nwk=packet.dst.address, ieee=ieee, extended_timeout=False, sleepy=False)
+    ]
+
+
+async def test_send_packet_unicast_extended_timeout_end_device(app, ieee, packet):
+    dev = app.add_device(nwk=packet.dst.address, ieee=ieee)
+    dev.node_desc = zdo_t.NodeDescriptor(logical_type=zdo_t.LogicalType.EndDevice)
+
+    asyncio.get_running_loop().call_later(
+        0.1,
+        app.ezsp_callback_handler,
+        "incomingRouteRecordHandler",
+        {
+            "source": packet.dst.address,
+            "sourceEui": ieee,
+            "lastHopLqi": 123,
+            "lastHopRssi": -60,
+            "relayList": [0x1234],
+        }.values(),
+    )
+
+    # A request sent straight through the application, not asking for longer retries
+    await _test_send_packet_unicast(
+        app,
+        packet.replace(
+            extended_timeout=False,
+            tx_options=zigpy.types.TransmitOptions.NONE,
+        ),
+        options=t.EmberApsOption.APS_OPTION_ENABLE_ROUTE_DISCOVERY,
+    )
+
+    # The node is still sleepy
+    assert app._ezsp._protocol.set_extended_timeout.mock_calls == [
+        call(nwk=packet.dst.address, ieee=ieee, extended_timeout=False, sleepy=True)
     ]
 
 

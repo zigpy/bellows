@@ -263,8 +263,12 @@ class EZSPv4(protocol.ProtocolHandler):
             self._extended_timeouts.pop(eui64, None)
 
     def _cache_extended_timeout(
-        self, ieee: t.EUI64, extended_timeout: bool, *, sleepy: bool
+        self, ieee: t.EUI64, extended_timeout: bool, *, sleepy: bool, generation: int
     ) -> None:
+        if generation != self._extended_timeouts_generation:
+            # The caches were forgotten while the NCP was being asked
+            return
+
         if extended_timeout and ieee not in self._address_table_entries.values():
             # Outside an address table entry bellows wrote, the flag can come from the
             # child table or the trust center address cache, both of which the stack
@@ -299,6 +303,7 @@ class EZSPv4(protocol.ProtocolHandler):
 
         # Nothing is known until a write has succeeded
         self._extended_timeouts.pop(ieee, None)
+        generation = self._extended_timeouts_generation
 
         own_index = next(
             (i for i, eui64 in self._address_table_entries.items() if eui64 == ieee),
@@ -310,7 +315,9 @@ class EZSPv4(protocol.ProtocolHandler):
             status = await self._set_extended_timeout(ieee, extended_timeout)
 
             if status == t.sl_Status.OK:
-                self._cache_extended_timeout(ieee, extended_timeout, sleepy=sleepy)
+                self._cache_extended_timeout(
+                    ieee, extended_timeout, sleepy=sleepy, generation=generation
+                )
             else:
                 self._forget_address_table_entry(own_index)
 
@@ -319,7 +326,9 @@ class EZSPv4(protocol.ProtocolHandler):
         curr_extended_timeout = await self._get_extended_timeout(ieee)
 
         if curr_extended_timeout == extended_timeout:
-            self._cache_extended_timeout(ieee, extended_timeout, sleepy=sleepy)
+            self._cache_extended_timeout(
+                ieee, extended_timeout, sleepy=sleepy, generation=generation
+            )
             return
 
         node_id = await self._lookup_node_id_by_eui64(ieee)
@@ -329,7 +338,9 @@ class EZSPv4(protocol.ProtocolHandler):
             status = await self._set_extended_timeout(ieee, extended_timeout)
 
             if status == t.sl_Status.OK:
-                self._cache_extended_timeout(ieee, extended_timeout, sleepy=sleepy)
+                self._cache_extended_timeout(
+                    ieee, extended_timeout, sleepy=sleepy, generation=generation
+                )
 
             return
 
@@ -346,7 +357,9 @@ class EZSPv4(protocol.ProtocolHandler):
             status = await self._set_extended_timeout(ieee, extended_timeout)
 
             if status == t.sl_Status.OK:
-                self._cache_extended_timeout(ieee, extended_timeout, sleepy=sleepy)
+                self._cache_extended_timeout(
+                    ieee, extended_timeout, sleepy=sleepy, generation=generation
+                )
 
             return
 
@@ -367,7 +380,12 @@ class EZSPv4(protocol.ProtocolHandler):
             newExtendedTimeout=extended_timeout,
         )
 
-        if t.sl_Status.from_ember_status(status) == t.sl_Status.OK:
+        if (
+            t.sl_Status.from_ember_status(status) == t.sl_Status.OK
+            and generation == self._extended_timeouts_generation
+        ):
             self._forget_address_table_entry(index)
             self._address_table_entries[index] = ieee
-            self._cache_extended_timeout(ieee, extended_timeout, sleepy=sleepy)
+            self._cache_extended_timeout(
+                ieee, extended_timeout, sleepy=sleepy, generation=generation
+            )

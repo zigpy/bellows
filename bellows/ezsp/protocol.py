@@ -56,6 +56,9 @@ class ProtocolHandler(abc.ABC):
         # Extended timeout flags `set_extended_timeout` relies on without asking the
         # NCP again, by EUI64
         self._extended_timeouts: dict[t.EUI64, bool] = {}
+        # Bumped by `forget_extended_timeouts`: a write that was still in flight then
+        # must not repopulate the caches
+        self._extended_timeouts_generation: int = 0
         self._fragment_manager = FragmentManager()
         self._fragment_ack_tasks: set[asyncio.Task] = set()
 
@@ -428,5 +431,6 @@ class ProtocolHandler(abc.ABC):
 
     def forget_extended_timeouts(self) -> None:
         """Forget the extended timeout flags cached by `set_extended_timeout`."""
+        self._extended_timeouts_generation += 1
         self._address_table_entries.clear()
         self._extended_timeouts.clear()
