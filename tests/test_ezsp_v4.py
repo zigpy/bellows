@@ -501,8 +501,8 @@ async def test_set_extended_timeout_no_entry(ezsp_f) -> None:
 
     # The address table size is cached and the next free slot is used
     await ezsp_f.set_extended_timeout(
-        nwk=0x1234,
-        ieee=t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11"),
+        nwk=0x5678,
+        ieee=t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:22"),
         extended_timeout=True,
     )
 
@@ -520,8 +520,8 @@ async def test_set_extended_timeout_no_entry(ezsp_f) -> None:
         ),
         call(
             addressTableIndex=1,
-            newEui64=t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11"),
-            newId=0x1234,
+            newEui64=t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:22"),
+            newId=0x5678,
             newExtendedTimeout=True,
         ),
     ]
@@ -581,10 +581,10 @@ async def test_set_extended_timeout_table_wraps(ezsp_f) -> None:
         t.Bool.false,
     )
 
-    for _ in range(3):
+    for i in range(3):
         await ezsp_f.set_extended_timeout(
-            nwk=0x1234,
-            ieee=t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11"),
+            nwk=0x1234 + i,
+            ieee=t.EUI64.convert(f"aa:bb:cc:dd:ee:ff:00:1{i}"),
             extended_timeout=True,
         )
 
@@ -615,6 +615,254 @@ async def test_set_extended_timeout_bad_table_size(ezsp_f) -> None:
     assert ezsp_f.getConfigurationValue.mock_calls == [
         call(t.EzspConfigId.CONFIG_ADDRESS_TABLE_SIZE)
     ]
+
+
+IEEE_A = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+IEEE_B = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:22")
+IEEE_C = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:33")
+
+
+def _reset_extended_timeout_mocks(ezsp_f) -> None:
+    for cmd in (
+        ezsp_f.getExtendedTimeout,
+        ezsp_f.lookupNodeIdByEui64,
+        ezsp_f.setExtendedTimeout,
+        ezsp_f.replaceAddressTableEntry,
+    ):
+        cmd.reset_mock(return_value=False, side_effect=False)
+
+
+def _mock_no_entry(ezsp_f, table_size: int = 8) -> None:
+    ezsp_f.setExtendedTimeout.return_value = ()
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.false,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (0xFFFF,)
+    ezsp_f.getConfigurationValue.return_value = (t.EmberStatus.SUCCESS, table_size)
+    ezsp_f.replaceAddressTableEntry.return_value = (
+        t.EmberStatus.SUCCESS,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        0xFFFF,
+        t.Bool.false,
+    )
+
+
+async def test_set_extended_timeout_cached_own_entry(ezsp_f) -> None:
+    """The flag in an address table entry bellows wrote is not read back."""
+    _mock_no_entry(ezsp_f)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    assert len(ezsp_f.replaceAddressTableEntry.mock_calls) == 1
+
+    _reset_extended_timeout_mocks(ezsp_f)
+    ezsp_f.setExtendedTimeout.return_value = ()
+
+    # Already set: no round-trips at all
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    assert ezsp_f.getExtendedTimeout.mock_calls == []
+    assert ezsp_f.setExtendedTimeout.mock_calls == []
+
+    # A change is written straight into the entry
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    assert ezsp_f.getExtendedTimeout.mock_calls == []
+    assert ezsp_f.lookupNodeIdByEui64.mock_calls == []
+    assert ezsp_f.replaceAddressTableEntry.mock_calls == []
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=IEEE_A, extendedTimeout=False),
+        call(remoteEui64=IEEE_A, extendedTimeout=True),
+    ]
+
+
+async def test_set_extended_timeout_cached_unset(ezsp_f) -> None:
+    """A flag that is not set is only read once (e.g. routers)."""
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.false,)
+
+    for _ in range(3):
+        await ezsp_f.set_extended_timeout(
+            nwk=0x1234, ieee=IEEE_A, extended_timeout=False
+        )
+
+    assert ezsp_f.getExtendedTimeout.mock_calls == [call(remoteEui64=IEEE_A)]
+    assert ezsp_f.setExtendedTimeout.mock_calls == []
+
+
+async def test_set_extended_timeout_child(ezsp_f) -> None:
+    """A flag set outside of bellows' own entries is always read again."""
+    # Children always report the flag as set, clearing it does not stick
+    ezsp_f.setExtendedTimeout.return_value = ()
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.true,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (0x1234,)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 2
+
+    # Clearing is cached
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 3
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=IEEE_A, extendedTimeout=False)
+    ]
+
+    # Setting it again forgets that
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 5
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=IEEE_A, extendedTimeout=False),
+        call(remoteEui64=IEEE_A, extendedTimeout=False),
+    ]
+
+
+async def test_set_extended_timeout_foreign_entry_set(ezsp_f) -> None:
+    """Setting the flag in an entry bellows did not write forgets the cached flag."""
+    ezsp_f.setExtendedTimeout.return_value = ()
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.false,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (0x1234,)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    # E.g. a trust center address cache entry, which the stack may reuse
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.true,)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 4
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=IEEE_A, extendedTimeout=True),
+        call(remoteEui64=IEEE_A, extendedTimeout=False),
+    ]
+
+
+async def test_set_extended_timeout_no_address_table_not_cached(ezsp_f) -> None:
+    """Without an address table, setting the flag may not stick."""
+    ezsp_f.setExtendedTimeout.return_value = ()
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.false,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (0xFFFF,)
+    ezsp_f.getConfigurationValue.return_value = (t.EmberStatus.SUCCESS, 0)
+
+    for _ in range(2):
+        await ezsp_f.set_extended_timeout(
+            nwk=0x1234, ieee=IEEE_A, extended_timeout=True
+        )
+
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 2
+    assert ezsp_f.setExtendedTimeout.mock_calls == 2 * [
+        call(remoteEui64=IEEE_A, extendedTimeout=True)
+    ]
+
+
+async def test_set_extended_timeout_eviction(ezsp_f) -> None:
+    """A device whose entry is replaced loses its cached flag."""
+    _mock_no_entry(ezsp_f, table_size=2)
+
+    for ieee in (IEEE_A, IEEE_B, IEEE_C):
+        await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=True)
+
+    # B is still cached
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_B, extended_timeout=True)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 3
+
+    # A was evicted by C, so it is read again and gets a new entry, evicting B
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 4
+    assert [
+        (c.kwargs["addressTableIndex"], c.kwargs["newEui64"])
+        for c in ezsp_f.replaceAddressTableEntry.mock_calls
+    ] == [(0, IEEE_A), (1, IEEE_B), (0, IEEE_C), (1, IEEE_A)]
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_B, extended_timeout=True)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 5
+
+
+async def test_set_extended_timeout_replace_failed(ezsp_f) -> None:
+    """A failed address table write is not cached."""
+    _mock_no_entry(ezsp_f)
+    ezsp_f.replaceAddressTableEntry.return_value = (
+        t.EmberStatus.ERR_FATAL,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        0xFFFF,
+        t.Bool.false,
+    )
+
+    for _ in range(2):
+        await ezsp_f.set_extended_timeout(
+            nwk=0x1234, ieee=IEEE_A, extended_timeout=True
+        )
+
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 2
+    assert len(ezsp_f.replaceAddressTableEntry.mock_calls) == 2
+
+
+async def test_set_extended_timeout_own_entry_write_fails(ezsp_f) -> None:
+    """A write to bellows' own entry that fails leaves nothing cached."""
+    _mock_no_entry(ezsp_f)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    # The NCP may have applied it before the response was lost
+    ezsp_f.setExtendedTimeout.side_effect = asyncio.TimeoutError()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await ezsp_f.set_extended_timeout(
+            nwk=0x1234, ieee=IEEE_A, extended_timeout=False
+        )
+
+    ezsp_f.setExtendedTimeout.side_effect = None
+    ezsp_f.setExtendedTimeout.return_value = ()
+
+    # Setting it back is not skipped
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=IEEE_A, extendedTimeout=False),
+        call(remoteEui64=IEEE_A, extendedTimeout=True),
+    ]
+
+
+async def test_set_extended_timeout_replace_raises(ezsp_f) -> None:
+    """An address table write that fails leaves nothing cached."""
+    _mock_no_entry(ezsp_f)
+
+    # Cached as unset
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 1
+
+    ezsp_f.replaceAddressTableEntry.side_effect = asyncio.TimeoutError()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await ezsp_f.set_extended_timeout(
+            nwk=0x1234, ieee=IEEE_A, extended_timeout=True
+        )
+
+    # The NCP may hold the flag now, so clearing it is not skipped
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.true,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (0x1234,)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=False)
+
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 3
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=IEEE_A, extendedTimeout=False)
+    ]
+
+
+async def test_forget_extended_timeouts(ezsp_f) -> None:
+    _mock_no_entry(ezsp_f)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    ezsp_f.forget_extended_timeouts()
+
+    # The flag is read again and the entry is not assumed to be bellows' own
+    ezsp_f.getExtendedTimeout.return_value = (t.Bool.true,)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=IEEE_A, extended_timeout=True)
+
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 3
+    assert len(ezsp_f.replaceAddressTableEntry.mock_calls) == 1
 
 
 async def test_send_concurrency(ezsp_f, caplog) -> None:
