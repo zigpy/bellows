@@ -2782,6 +2782,56 @@ async def test_write_network_info(
     ]
 
 
+@pytest.mark.parametrize("has_children", [True, False])
+async def test_write_network_info_reset_order(
+    app: ControllerApplication,
+    ieee: zigpy_t.EUI64,
+    zigpy_backup: zigpy.backups.NetworkBackup,
+    has_children: bool,
+) -> None:
+    """Test that children are written while the network is stopped and then loaded."""
+    if not has_children:
+        zigpy_backup.network_info.children = []
+
+    calls = MagicMock()
+    calls.attach_mock(app._ezsp._protocol.formNetwork, "formNetwork")
+    calls.attach_mock(app._ezsp._protocol.write_child_data, "write_child_data")
+
+    with patch.object(app, "_reset") as reset, patch.object(
+        app, "_ensure_network_running"
+    ) as ensure_network_running:
+        calls.attach_mock(reset, "_reset")
+        calls.attach_mock(ensure_network_running, "_ensure_network_running")
+
+        await app.write_network_info(
+            node_info=zigpy_backup.node_info,
+            network_info=zigpy_backup.network_info,
+        )
+
+    # Everything after the network is formed
+    names = [name for name, _, _ in calls.mock_calls]
+    after_form = calls.mock_calls[names.index("formNetwork") + 1 :]
+
+    if has_children:
+        assert after_form == [
+            call._reset(),
+            call.write_child_data(
+                {
+                    t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11"): zigpy_t.NWK(0x1234),
+                    t.EUI64.convert("11:22:33:44:55:66:77:88"): zigpy_t.NWK(0x5678),
+                }
+            ),
+            call._reset(),
+            call._ensure_network_running(),
+        ]
+    else:
+        # The NWK update ID is still only loaded from NVRAM after a reset
+        assert after_form == [
+            call._reset(),
+            call._ensure_network_running(),
+        ]
+
+
 async def test_write_network_info_unsupported_tx_power(
     app: ControllerApplication,
     ieee: zigpy_t.EUI64,
