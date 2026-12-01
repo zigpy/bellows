@@ -267,7 +267,13 @@ class ControllerApplication(zigpy.application.ControllerApplication):
 
         await self._ensure_network_running()
 
-        if await repairs.fix_invalid_tclk_partner_ieee(ezsp):
+        # Every repair must run, the NCP is reset once if any of them changed NVRAM
+        repaired = [
+            await repairs.fix_invalid_tclk_partner_ieee(ezsp),
+            await repairs.fix_duplicate_children(ezsp),
+        ]
+
+        if any(repaired):
             await self._reset()
             await self._ensure_network_running()
 
@@ -634,9 +640,14 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             if eui64 in network_info.nwk_addresses
         }
 
-        # Resetting the adapter after writing the child table is important! Otherwise,
-        # NVRAM will not be fully re-read, causing issues.
-        await ezsp.write_child_data(children_with_nwk_addresses)
+        if children_with_nwk_addresses:
+            # We need the stack to be disabled before we write NVRAM. There is no other
+            # command to stop a running stack, unfortunately.
+            await self._reset()
+            await ezsp.write_child_data(children_with_nwk_addresses)
+
+        # NVRAM (the child table and the NWK update ID) is only re-read on startup, not
+        # when the stack starts
         await self._reset()
 
         await self._ensure_network_running()
