@@ -303,6 +303,11 @@ def _create_app_for_startup(
 
     proto.leaveNetwork.side_effect = mock_leave
     proto.getConfigurationValue.return_value = [t.EmberStatus.SUCCESS, 1]
+    proto.getParentChildParameters.return_value = [
+        0,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        t.EmberNodeId(0xFFFF),
+    ]
     proto.networkState.return_value = [network_state]
     proto.setInitialSecurityState.return_value = [t.EmberStatus.SUCCESS]
     proto.formNetwork.return_value = [t.EmberStatus.SUCCESS]

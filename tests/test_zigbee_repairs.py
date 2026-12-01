@@ -186,15 +186,27 @@ def child_token(eui64: str, nwk: int) -> GetTokenDataRsp:
 
 
 @pytest.mark.parametrize(
-    ("tokens", "removed"),
+    ("tokens", "child_count", "reads", "removed"),
     [
-        # No duplicates
+        # No children, the table is not read
+        (
+            [
+                child_token("00:11:22:33:44:55:66:00", 0x0000),
+            ],
+            0,
+            0,
+            [],
+        ),
+        # No duplicates, the scan stops after the last loaded entry
         (
             [
                 child_token("00:11:22:33:44:55:66:00", 0x1000),
                 child_token("00:11:22:33:44:55:66:01", 0x1001),
                 child_token("00:00:00:00:00:00:00:00", 0x0000),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
             ],
+            2,
+            2,
             [],
         ),
         # Erased and invalid entries keep their EUI64 but are not loaded by the stack
@@ -204,10 +216,15 @@ def child_token(eui64: str, nwk: int) -> GetTokenDataRsp:
                 child_token("00:11:22:33:44:55:66:00", 0x0000),
                 child_token("00:11:22:33:44:55:66:00", 0xFFF8),
                 child_token("00:11:22:33:44:55:66:00", 0xFFFF),
+                child_token("00:11:22:33:44:55:66:01", 0x1001),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
             ],
+            2,
+            5,
             [],
         ),
-        # Duplicates, including one with a different NWK address
+        # Duplicates count towards the child count, including one with a different
+        # NWK address
         (
             [
                 child_token("00:11:22:33:44:55:66:00", 0x1000),
@@ -215,15 +232,36 @@ def child_token(eui64: str, nwk: int) -> GetTokenDataRsp:
                 child_token("00:11:22:33:44:55:66:00", 0x1000),
                 child_token("00:00:00:00:00:00:00:00", 0x0000),
                 child_token("00:11:22:33:44:55:66:01", 0x2001),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
             ],
+            4,
+            5,
             [2, 4],
+        ),
+        # The scan never reads past the end of the table
+        (
+            [
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+            ],
+            3,
+            2,
+            [1],
         ),
     ],
 )
 async def test_fix_duplicate_children(
-    ezsp_f: EZSP, tokens: list[GetTokenDataRsp], removed: list[int], caplog
+    ezsp_f: EZSP,
+    tokens: list[GetTokenDataRsp],
+    child_count: int,
+    reads: int,
+    removed: list[int],
+    caplog,
 ) -> None:
     """Test that duplicate child table entries are erased."""
+    ezsp_f.getParentChildParameters = AsyncMock(
+        return_value=[child_count, t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"), 0xFFFF]
+    )
     ezsp_f.getConfigurationValue = AsyncMock(
         return_value=[t.EmberStatus.SUCCESS, len(tokens)]
     )
@@ -233,12 +271,18 @@ async def test_fix_duplicate_children(
     with caplog.at_level(logging.WARNING):
         assert await repairs.fix_duplicate_children(ezsp_f) is bool(removed)
 
-    assert ezsp_f.getConfigurationValue.mock_calls == [
-        call(configId=t.EzspConfigId.CONFIG_MAX_END_DEVICE_CHILDREN)
-    ]
+    assert ezsp_f.getParentChildParameters.mock_calls == [call()]
+
+    if child_count == 0:
+        assert len(ezsp_f.getConfigurationValue.mock_calls) == 0
+    else:
+        assert ezsp_f.getConfigurationValue.mock_calls == [
+            call(configId=t.EzspConfigId.CONFIG_MAX_END_DEVICE_CHILDREN)
+        ]
+
     assert ezsp_f.getTokenData.mock_calls == [
         call(token=t.NV3KeyId.NVM3KEY_STACK_CHILD_TABLE, index=index)
-        for index in range(len(tokens))
+        for index in range(reads)
     ]
 
     expected_calls = []
@@ -259,6 +303,9 @@ async def test_fix_duplicate_children(
 
 async def test_fix_duplicate_children_old_firmware(ezsp_f: EZSP, caplog) -> None:
     """Test that nothing is done when the firmware has no NV3 interface."""
+    ezsp_f.getParentChildParameters = AsyncMock(
+        return_value=[1, t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"), 0xFFFF]
+    )
     ezsp_f.getConfigurationValue = AsyncMock(return_value=[t.EmberStatus.SUCCESS, 32])
     ezsp_f.getTokenData = AsyncMock(side_effect=InvalidCommandError())
     ezsp_f.setTokenData = AsyncMock()

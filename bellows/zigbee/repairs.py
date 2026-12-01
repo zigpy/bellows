@@ -53,15 +53,28 @@ async def fix_invalid_tclk_partner_ieee(ezsp: EZSP) -> bool:
 
 async def fix_duplicate_children(ezsp: EZSP) -> bool:
     """Remove duplicate child table entries left behind by a restore."""
+
+    # When the network starts, the stack counts every child entry it loaded from NVRAM,
+    # duplicates included. The count is zero until the network is running.
+    (child_count, _, _) = await ezsp.getParentChildParameters()
+
+    if child_count == 0:
+        return False
+
     (status, max_children) = await ezsp.getConfigurationValue(
         configId=t.EzspConfigId.CONFIG_MAX_END_DEVICE_CHILDREN
     )
     assert t.sl_Status.from_ember_status(status) == t.sl_Status.OK
 
     seen: set[t.EUI64] = set()
+    valid_entries = 0
     fixed = False
 
     for index in range(max_children):
+        # Every loaded entry has been seen, the rest of the table is unused
+        if valid_entries == child_count:
+            break
+
         try:
             rsp = await ezsp.getTokenData(
                 token=t.NV3KeyId.NVM3KEY_STACK_CHILD_TABLE, index=index
@@ -80,6 +93,8 @@ async def fix_duplicate_children(ezsp: EZSP) -> bool:
         # keep their EUI64, so they must not count as duplicates.
         if not 0x0000 < entry.id < 0xFFF8:
             continue
+
+        valid_entries += 1
 
         # The stack's child lookups find the lowest index first, so keep that one
         if entry.eui64 not in seen:
