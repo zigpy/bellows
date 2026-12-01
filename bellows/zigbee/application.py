@@ -645,8 +645,10 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             # command to stop a running stack, unfortunately.
             await self._reset()
             await ezsp.write_child_data(children_with_nwk_addresses)
-            # NVRAM is only re-read on startup, not when the stack starts.
-            await self._reset()
+
+        # NVRAM (the child table and the NWK update ID) is only re-read on startup, not
+        # when the stack starts
+        await self._reset()
 
         await self._ensure_network_running()
 
