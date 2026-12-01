@@ -267,7 +267,13 @@ class ControllerApplication(zigpy.application.ControllerApplication):
 
         await self._ensure_network_running()
 
-        if await repairs.fix_invalid_tclk_partner_ieee(ezsp):
+        # Every repair must run, the NCP is reset once if any of them changed NVRAM
+        repaired = [
+            await repairs.fix_invalid_tclk_partner_ieee(ezsp),
+            await repairs.fix_duplicate_children(ezsp),
+        ]
+
+        if any(repaired):
             await self._reset()
             await self._ensure_network_running()
 

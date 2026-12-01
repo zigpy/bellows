@@ -2506,29 +2506,36 @@ async def test_connect_failure(app: ControllerApplication) -> None:
     assert len(ezsp.disconnect.mock_calls) == 1
 
 
-async def test_repair_tclk_partner_ieee(
-    app: ControllerApplication, ieee: zigpy_t.EUI64
+@pytest.mark.parametrize(
+    ("tclk_fixed", "children_fixed", "resets"),
+    [
+        (False, False, 0),
+        (True, False, 1),
+        (False, True, 1),
+        (True, True, 1),
+    ],
+)
+async def test_repairs_reset_once(
+    app: ControllerApplication,
+    ieee: zigpy_t.EUI64,
+    tclk_fixed: bool,
+    children_fixed: bool,
+    resets: int,
 ) -> None:
-    """Test that EZSP is reset after repairing TCLK."""
+    """Test that every repair runs and EZSP is reset once if any changed NVRAM."""
     app._reset = AsyncMock()
+    fix_tclk = AsyncMock(return_value=tclk_fixed)
+    fix_children = AsyncMock(return_value=children_fixed)
 
     with mock_for_startup(app, ieee), patch(
-        "bellows.zigbee.repairs.fix_invalid_tclk_partner_ieee",
-        AsyncMock(return_value=False),
-    ):
+        "bellows.zigbee.repairs.fix_invalid_tclk_partner_ieee", fix_tclk
+    ), patch("bellows.zigbee.repairs.fix_duplicate_children", fix_children):
         await app.connect()
         await app.start_network()
 
-    assert len(app._reset.mock_calls) == 0
-    app._reset.reset_mock()
-
-    with mock_for_startup(app, ieee), patch(
-        "bellows.zigbee.repairs.fix_invalid_tclk_partner_ieee",
-        AsyncMock(return_value=True),
-    ):
-        await app.start_network()
-
-    assert len(app._reset.mock_calls) == 1
+    assert fix_tclk.mock_calls == [call(app._ezsp)]
+    assert fix_children.mock_calls == [call(app._ezsp)]
+    assert len(app._reset.mock_calls) == resets
 
 
 @pytest.fixture
