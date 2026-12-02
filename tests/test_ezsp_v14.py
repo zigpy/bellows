@@ -851,9 +851,53 @@ async def test_set_extended_timeout_own_entry_write_rejected(ezsp_f) -> None:
     assert ezsp_f._address_table_entries == {}
     assert ezsp_f._extended_timeouts == {}
 
-    # The flag is read again
-    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=True)
+    # The flag is read again in the same call
     assert len(ezsp_f.getExtendedTimeout.mock_calls) == 2
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=True)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 3
+
+
+async def test_set_extended_timeout_own_entry_write_rejected_rewrites(ezsp_f) -> None:
+    """A rejected write to bellows' own entry still sets the flag for this send."""
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f.getExtendedTimeout.side_effect = [
+        # Unset before the first write
+        (t.sl_Status.FAIL,),
+        # The stack dropped bellows' entry, the flag is now set elsewhere
+        (t.sl_Status.OK,),
+    ]
+    ezsp_f.lookupNodeIdByEui64.return_value = (t.sl_Status.NOT_FOUND, 0xFFFF)
+    ezsp_f.getConfigurationValue.return_value = (t.sl_Status.OK, 8)
+    ezsp_f.replaceAddressTableEntry.return_value = (
+        t.sl_Status.OK,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        0xFFFF,
+        t.Bool.false,
+    )
+    ezsp_f.setExtendedTimeout.return_value = (t.sl_Status.FAIL,)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=True)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=False)
+
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=ieee, extendedTimeout=False)
+    ]
+    assert ezsp_f.replaceAddressTableEntry.mock_calls == [
+        call(
+            addressTableIndex=0,
+            newEui64=ieee,
+            newId=0x1234,
+            newExtendedTimeout=True,
+        ),
+        call(
+            addressTableIndex=1,
+            newEui64=ieee,
+            newId=0x1234,
+            newExtendedTimeout=False,
+        ),
+    ]
+    assert ezsp_f._address_table_entries == {1: ieee}
 
 
 async def test_set_extended_timeout_write_rejected(ezsp_f) -> None:

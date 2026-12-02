@@ -318,10 +318,11 @@ class EZSPv4(protocol.ProtocolHandler):
                 self._cache_extended_timeout(
                     ieee, extended_timeout, sleepy=sleepy, generation=generation
                 )
-            else:
-                self._forget_address_table_entry(own_index)
+                return
 
-            return
+            # Rejected, most likely because the stack no longer holds an entry for this
+            # node: set the flag below as if bellows had never written one
+            self._forget_address_table_entry(own_index)
 
         curr_extended_timeout = await self._get_extended_timeout(ieee)
 
