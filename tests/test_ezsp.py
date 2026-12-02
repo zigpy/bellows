@@ -193,7 +193,15 @@ async def _test_form_network(ezsp, initial_result, final_result):
 async def test_form_network():
     ezsp = await make_connected_ezsp(version=4)
 
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp._protocol._address_table_entries[0] = ieee
+    ezsp._protocol._extended_timeouts[ieee] = True
+
     await _test_form_network(ezsp, [t.EmberStatus.SUCCESS], b"\x90")
+
+    # The cached extended timeout flags are forgotten
+    assert ezsp._protocol._address_table_entries == {}
+    assert ezsp._protocol._extended_timeouts == {}
 
 
 async def test_form_network_fail():
@@ -694,11 +702,34 @@ async def test_leave_network(
         ezsp_f.handle_callback("stackStatusHandler", [t.EmberStatus.NETWORK_DOWN])
         return t.sl_Status.OK
 
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f._protocol._address_table_entries[0] = ieee
+    ezsp_f._protocol._extended_timeouts[ieee] = True
+
     with patch.object(ezsp_f._protocol, "leave_network", new_callable=AsyncMock) as m:
         m.side_effect = _mock_leave
         await ezsp_f.leaveNetwork(timeout=0.01, **kwargs)
 
     assert m.mock_calls == [call(options=options)]
+
+    # The cached extended timeout flags are forgotten
+    assert ezsp_f._protocol._address_table_entries == {}
+    assert ezsp_f._protocol._extended_timeouts == {}
+
+
+async def test_reset_forgets_extended_timeouts(ezsp_f):
+    """A reset starts with a new protocol handler, which knows no flags."""
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f._protocol._address_table_entries[0] = ieee
+    ezsp_f._protocol._extended_timeouts[ieee] = True
+
+    ezsp_f._gw.reset = AsyncMock()
+    ezsp_f.start_ezsp = MagicMock()
+    ezsp_f.stop_ezsp = MagicMock()
+    await ezsp_f.reset()
+
+    assert ezsp_f._protocol._address_table_entries == {}
+    assert ezsp_f._protocol._extended_timeouts == {}
 
 
 async def test_xncp_token_override(ezsp_f):
@@ -1262,6 +1293,11 @@ async def test_xncp_send_unicast(
     """Test sending a unicast via the combined XNCP command."""
     ezsp_f._xncp_features = xncp.FirmwareFeatures.COMBINED_SEND
 
+    # The firmware may write the address table itself when setting the flag
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f._protocol._address_table_entries[0] = ieee
+    ezsp_f._protocol._extended_timeouts[ieee] = True
+
     aps_frame = t.EmberApsFrame(
         profileId=0x0104,
         clusterId=0x0006,
@@ -1292,6 +1328,13 @@ async def test_xncp_send_unicast(
 
     assert status == t.sl_Status.OK
     assert sequence == 0x12
+
+    if extended_timeout is None:
+        assert ezsp_f._protocol._address_table_entries == {0: ieee}
+        assert ezsp_f._protocol._extended_timeouts == {ieee: True}
+    else:
+        assert ezsp_f._protocol._address_table_entries == {}
+        assert ezsp_f._protocol._extended_timeouts == {}
 
     assert mock_send.mock_calls == [
         call(

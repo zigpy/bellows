@@ -51,6 +51,14 @@ class ProtocolHandler(abc.ABC):
         self._address_table_size: int | None = None
         # Next address table slot `set_extended_timeout` will write
         self._address_table_cursor: int = 0
+        # Address table slots written by `set_extended_timeout`, by index
+        self._address_table_entries: dict[int, t.EUI64] = {}
+        # Extended timeout flags `set_extended_timeout` relies on without asking the
+        # NCP again, by EUI64
+        self._extended_timeouts: dict[t.EUI64, bool] = {}
+        # Bumped by `forget_extended_timeouts`: a write that was still in flight then
+        # must not repopulate the caches
+        self._extended_timeouts_generation: int = 0
         self._fragment_manager = FragmentManager()
         self._fragment_ack_tasks: set[asyncio.Task] = set()
 
@@ -412,6 +420,17 @@ class ProtocolHandler(abc.ABC):
 
     @abc.abstractmethod
     async def set_extended_timeout(
-        self, nwk: t.NWK, ieee: t.EUI64, extended_timeout: bool = True
+        self,
+        nwk: t.NWK,
+        ieee: t.EUI64,
+        extended_timeout: bool = True,
+        *,
+        sleepy: bool = True,
     ) -> None:
         raise NotImplementedError()
+
+    def forget_extended_timeouts(self) -> None:
+        """Forget the extended timeout flags cached by `set_extended_timeout`."""
+        self._extended_timeouts_generation += 1
+        self._address_table_entries.clear()
+        self._extended_timeouts.clear()

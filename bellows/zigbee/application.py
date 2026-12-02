@@ -1299,6 +1299,12 @@ class ControllerApplication(zigpy.application.ControllerApplication):
                                     nwk=device.nwk,
                                     ieee=device.ieee,
                                     extended_timeout=extended_timeout,
+                                    # Only a node descriptor of a router rules out a
+                                    # sleepy node, whatever retries the request asks for
+                                    sleepy=not (
+                                        device.node_desc is not None
+                                        and device.node_desc.is_router
+                                    ),
                                 )
 
                             if packet.source_route is not None:
