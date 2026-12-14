@@ -454,6 +454,17 @@ class AshProtocol(asyncio.Protocol):
 
         return out
 
+    @staticmethod
+    def _control_byte(frame_bytes: bytes) -> int | None:
+        """Control byte of a stuffed frame, even if the rest of it is corrupted"""
+        if frame_bytes[0] != Reserved.ESCAPE:
+            return frame_bytes[0]
+
+        if len(frame_bytes) < 2:
+            return None
+
+        return frame_bytes[1] ^ 0b00100000
+
     def data_received(self, data: bytes) -> None:
         _LOGGER.debug("Received data %s", data.hex())
         self._buffer.extend(data)
@@ -500,10 +511,13 @@ class AshProtocol(asyncio.Protocol):
                         "Failed to parse frame %r", frame_bytes, exc_info=True
                     )
 
-                    # Reject DATA frame parse errors (SDK behavior)
+                    # Reject DATA frame parse errors (SDK behavior). The frame type is
+                    # read from this frame's own bytes, which may have failed to unstuff
+                    control = self._control_byte(frame_bytes)
+
                     if (
-                        len(data) > 0
-                        and (data[0] & DataFrame.MASK) == DataFrame.MASK_VALUE
+                        control is not None
+                        and (control & DataFrame.MASK) == DataFrame.MASK_VALUE
                     ):
                         self._reject_frame()
                 else:

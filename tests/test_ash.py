@@ -901,3 +901,58 @@ def test_ncp_failure_comparison() -> None:
     assert exc1 == exc1
     assert exc1 != exc2
     assert exc2 != t.NcpResetCode.RESET_POWER_ON
+
+
+def _stuffed(frame: ash.AshFrame) -> bytes:
+    return bytes(ash.AshProtocol._stuff_bytes(frame.to_bytes())) + bytes(
+        [ash.Reserved.FLAG]
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunk", "nak_expected"),
+    [
+        # A DATA frame with an invalid escape sequence, after a valid ACK frame
+        (
+            _stuffed(ash.AckFrame(res=0, ncp_ready=0, ack_num=0))
+            + b"\x00\x01\x02\x7d\xab\x03\x04\x7e",
+            True,
+        ),
+        # The same, with the DATA frame's control byte (0x11) itself escaped
+        (
+            _stuffed(ash.AckFrame(res=0, ncp_ready=0, ack_num=0))
+            + b"\x7d\x31\x01\x02\x7d\xab\x03\x04\x7e",
+            True,
+        ),
+        # An ACK frame with an invalid escape sequence, after a valid DATA frame
+        (
+            _stuffed(ash.DataFrame(frm_num=0, re_tx=0, ack_num=0, ezsp_frame=b"hi"))
+            + b"\x81\x7d\xab\x00\x7e",
+            False,
+        ),
+        # A lone escape byte carries no control byte
+        (b"\x7d\x7e", False),
+    ],
+    ids=["data-after-ack", "escaped-control", "ack-after-data", "lone-escape"],
+)
+def test_unstuffing_error_rejects_by_own_frame_type(
+    chunk: bytes, nak_expected: bool
+) -> None:
+    """The NAK decision for a frame that fails to unstuff uses that frame's type."""
+    ezsp = MagicMock()
+    protocol = ash.AshProtocol(ezsp)
+    transport = MagicMock()
+    transport.is_closing.return_value = False
+    protocol.connection_made(transport)
+    protocol._write_frame = MagicMock(wraps=protocol._write_frame)
+
+    protocol.data_received(chunk)
+
+    naks = [
+        c
+        for c in protocol._write_frame.mock_calls
+        if isinstance(c.args[0], ash.NakFrame)
+    ]
+
+    assert bool(naks) is nak_expected
+    assert protocol._in_reject_condition is nak_expected
