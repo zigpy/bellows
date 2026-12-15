@@ -47,6 +47,8 @@ class XncpCommandId(t.enum16):
     GET_ROUTE_TABLE_ENTRY_REQ = 0x0007
     GET_TX_POWER_INFO_REQ = 0x0008
     SEND_UNICAST_REQ = 0x0009
+    SET_NODE_DESC_MFG_CODE_REQ = 0x000A
+    CLEAR_NODE_DESC_MFG_CODE_REQ = 0x000B
     SET_LED_STATE_REQ = 0x0F00
 
     GET_SUPPORTED_FEATURES_RSP = GET_SUPPORTED_FEATURES_REQ | 0x8000
@@ -59,6 +61,8 @@ class XncpCommandId(t.enum16):
     GET_ROUTE_TABLE_ENTRY_RSP = GET_ROUTE_TABLE_ENTRY_REQ | 0x8000
     GET_TX_POWER_INFO_RSP = GET_TX_POWER_INFO_REQ | 0x8000
     SEND_UNICAST_RSP = SEND_UNICAST_REQ | 0x8000
+    SET_NODE_DESC_MFG_CODE_RSP = SET_NODE_DESC_MFG_CODE_REQ | 0x8000
+    CLEAR_NODE_DESC_MFG_CODE_RSP = CLEAR_NODE_DESC_MFG_CODE_REQ | 0x8000
     SET_LED_STATE_RSP = SET_LED_STATE_REQ | 0x8000
 
     UNKNOWN = 0xFFFF
@@ -79,8 +83,10 @@ class XncpStatus(t.enum8):
     # Gecko SDK 4.x: `EmberStatus`
     EMBER_BAD_ARGUMENT = 0x02
     EMBER_NOT_FOUND = 0x03
+    EMBER_TABLE_FULL = 0xB4
 
     # Simplicity SDK: low octet of an `sl_status_t`
+    SL_STATUS_FULL = 0x1C
     SL_STATUS_INVALID_PARAMETER = 0x21
     SL_STATUS_NOT_FOUND = 0x2D
 
@@ -154,6 +160,9 @@ class FirmwareFeatures(t.bitmap32):
     # A unicast can be sent, its source route and extended timeout applied, in a
     # single command
     COMBINED_SEND = 1 << 8
+
+    # The manufacturer code in the node descriptor can be set per requesting device
+    NODE_DESC_MFG_CODE = 1 << 9
 
     # The firmware exposes adapter LED control
     LED_CONTROL = 1 << 31
@@ -303,6 +312,28 @@ class SendUnicastReq(XncpCommandPayload):
 class SendUnicastRsp(XncpCommandPayload):
     status: sl_Status
     sequence: t.uint8_t
+
+
+@register_command(XncpCommandId.SET_NODE_DESC_MFG_CODE_REQ)
+class SetNodeDescMfgCodeReq(XncpCommandPayload):
+    nwk: t.NWK
+    manufacturer_code: t.uint16_t
+
+
+@register_command(XncpCommandId.SET_NODE_DESC_MFG_CODE_RSP)
+class SetNodeDescMfgCodeRsp(XncpCommandPayload):
+    pass
+
+
+@register_command(XncpCommandId.CLEAR_NODE_DESC_MFG_CODE_REQ)
+class ClearNodeDescMfgCodeReq(XncpCommandPayload):
+    # `0xFFFF` clears every entry
+    nwk: t.NWK
+
+
+@register_command(XncpCommandId.CLEAR_NODE_DESC_MFG_CODE_RSP)
+class ClearNodeDescMfgCodeRsp(XncpCommandPayload):
+    pass
 
 
 @register_command(XncpCommandId.SET_LED_STATE_REQ)

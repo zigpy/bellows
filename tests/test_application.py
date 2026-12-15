@@ -3,6 +3,7 @@ import contextlib
 from datetime import timedelta
 import importlib.metadata
 import logging
+import time
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch, sentinel
 
 import pytest
@@ -21,6 +22,7 @@ from bellows.exception import (
     EzspError,
     InvalidCommandError,
     InvalidTxPower,
+    XncpStatusError,
 )
 import bellows.ezsp as ezsp
 from bellows.ezsp.v9.commands import GetTokenDataRsp
@@ -35,6 +37,7 @@ from bellows.ezsp.xncp import (
     GetTxPowerInfoRsp,
     SendUnicastFlags,
     SendUnicastReq,
+    XncpStatus,
 )
 from bellows.multicast import Multicast
 import bellows.types
@@ -2894,6 +2897,26 @@ async def test_write_network_info_restores_route_table(
     )
 
 
+async def test_write_network_info_restores_node_desc_mfg_codes(
+    app: ControllerApplication,
+    zigpy_backup: zigpy.backups.NetworkBackup,
+) -> None:
+    """Writing network settings resets the NCP, so its list is sent again."""
+    table = FakeNodeDescTable()
+    table.install(app._ezsp)
+    app.add_device(AQARA_IEEE, 0x1111)
+    app._node_desc_mfg_codes[t.NWK(0x1111)] = 0x115F
+
+    with patch.object(app, "_reset"):
+        await app.write_network_info(
+            node_info=zigpy_backup.node_info,
+            network_info=zigpy_backup.network_info,
+        )
+
+    await _node_desc_synced(app)
+    assert table.entries == {0x1111: 0x115F}
+
+
 @pytest.mark.parametrize(
     ("node_ieee", "current_eui64", "can_rewrite", "can_burn", "confirmation_flag"),
     [
@@ -3658,3 +3681,559 @@ async def test_send_gpdf_other_channel(app: ControllerApplication) -> None:
 def test_gpdf_sent_without_pending(app: ControllerApplication) -> None:
     """A GPDF sent after it was given up on is ignored."""
     app.ezsp_callback_handler("dGpSentHandler", [t.EmberStatus.SUCCESS, 0])
+
+
+AQARA_IEEE = t.EUI64.convert("54:ef:44:00:00:00:00:01")
+XIAOMI_IEEE = t.EUI64.convert("04:cf:8c:00:00:00:00:02")
+OTHER_IEEE = t.EUI64.convert("01:22:33:00:00:00:00:03")
+
+
+class FakeNodeDescTable:
+    """The firmware's list of devices answered with their own manufacturer code."""
+
+    def __init__(self, size: int = 128) -> None:
+        self.size = size
+        self.full_status = XncpStatus.SL_STATUS_FULL
+        self.entries: dict[int, int] = {}
+        self.set_failures: list[Exception] = []
+        self.clear_failures: list[Exception] = []
+        self.clear_all_failures: list[Exception] = []
+
+    def install(self, ezsp) -> None:
+        ezsp._xncp_features |= FirmwareFeatures.NODE_DESC_MFG_CODE
+        ezsp.xncp_set_node_desc_mfg_code = AsyncMock(side_effect=self.set)
+        ezsp.xncp_clear_node_desc_mfg_code = AsyncMock(side_effect=self.clear)
+        ezsp.xncp_clear_all_node_desc_mfg_codes = AsyncMock(side_effect=self.clear_all)
+
+    async def set(self, nwk: int, manufacturer_code: int) -> None:
+        await asyncio.sleep(0)
+
+        if self.set_failures:
+            raise self.set_failures.pop(0)
+
+        if nwk not in self.entries and len(self.entries) >= self.size:
+            raise XncpStatusError("XNCP response error", status=self.full_status)
+
+        self.entries[nwk] = manufacturer_code
+
+    async def clear(self, nwk: int) -> None:
+        await asyncio.sleep(0)
+
+        if self.clear_failures:
+            raise self.clear_failures.pop(0)
+
+        self.entries.pop(nwk, None)
+
+    async def clear_all(self) -> None:
+        await asyncio.sleep(0)
+
+        if self.clear_all_failures:
+            raise self.clear_all_failures.pop(0)
+
+        self.entries.clear()
+
+
+async def _node_desc_synced(app: ControllerApplication) -> None:
+    while (task := app._node_desc_mfg_codes_task) is not None and not task.done():
+        await task
+
+
+@pytest.fixture
+def node_desc_app(app: ControllerApplication):
+    """An app with firmware that answers Node_Desc_req per device."""
+    table = FakeNodeDescTable()
+    table.install(app._ezsp)
+    app.node_desc_table = table
+
+    # Joins go through zigpy, without initializing the devices
+    with (
+        patch.object(zigpy.device.ZigbeeDevice, "schedule_initialize"),
+        patch.object(zigpy.device.ZigbeeDevice, "schedule_group_membership_scan"),
+    ):
+        yield app
+
+
+@pytest.mark.parametrize("has_feature", [True, False])
+async def test_startup_node_desc_mfg_codes(app, ieee, has_feature):
+    """The firmware is told which devices to answer with their own code."""
+    app.add_device(AQARA_IEEE, 0x1111)
+    app.add_device(XIAOMI_IEEE, 0x2222)
+    app.add_device(OTHER_IEEE, 0x3333)
+    table = FakeNodeDescTable()
+    table.entries[0x4444] = 0x115F  # Left over from before a network restart
+
+    with mock_for_startup(app, ieee) as ezsp:
+        ezsp.xncp_set_node_desc_mfg_code = AsyncMock()
+
+        if has_feature:
+            table.install(ezsp)
+
+        await app.connect()
+        await app.start_network()
+        await _node_desc_synced(app)
+
+    if has_feature:
+        assert table.entries == {0x1111: 0x115F, 0x2222: 0x115F}
+        assert app._node_desc_mfg_codes == table.entries
+
+        # Later syncs only send differences
+        app._sync_node_desc_mfg_codes()
+        await _node_desc_synced(app)
+        assert len(ezsp.xncp_clear_all_node_desc_mfg_codes.mock_calls) == 1
+        assert len(ezsp.xncp_set_node_desc_mfg_code.mock_calls) == 2
+    else:
+        assert ezsp.xncp_set_node_desc_mfg_code.mock_calls == []
+        assert app._node_desc_mfg_codes == {}
+
+
+async def test_startup_node_desc_mfg_codes_clear_fails(app, ieee, caplog):
+    """The old list is cleared before anything is set, retrying until it works."""
+    app.add_device(AQARA_IEEE, 0x1111)
+    table = FakeNodeDescTable()
+    table.entries[0x4444] = 0x115F
+    table.clear_all_failures = [TimeoutError(), TimeoutError()]
+
+    with mock_for_startup(app, ieee) as ezsp:
+        table.install(ezsp)
+        await app.connect()
+
+        with caplog.at_level(logging.WARNING):
+            await app.start_network()
+            await _node_desc_synced(app)
+            app._sync_node_desc_mfg_codes()
+            await _node_desc_synced(app)
+
+        assert table.entries == {0x4444: 0x115F}
+        assert caplog.text.count("Failed to clear the manufacturer codes") == 1
+
+        app._sync_node_desc_mfg_codes()
+        await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F}
+
+
+async def test_node_desc_mfg_codes_join_move_leave(node_desc_app):
+    """An entry follows its device's address and goes when the device leaves."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    app.handle_join(0x3333, OTHER_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    assert table.entries == {0x1111: 0x115F}
+
+    app.handle_join(0x2222, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    assert table.entries == {0x2222: 0x115F}
+
+    app.handle_leave(0x2222, AQARA_IEEE)
+    await _node_desc_synced(app)
+    assert table.entries == {}
+
+    # Rejoining lists it again
+    app.handle_join(0x2222, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    assert table.entries == {0x2222: 0x115F}
+    assert app._node_desc_mfg_codes == table.entries
+
+
+async def test_node_desc_mfg_codes_changes_during_sync(node_desc_app):
+    """Changes made while the firmware is being updated are not lost."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    app.handle_join(0x2222, XIAOMI_IEEE, 0x0000)
+    await asyncio.sleep(0)
+    app.handle_join(0x5555, AQARA_IEEE, 0x0000)
+    app.handle_leave(0x2222, XIAOMI_IEEE)
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x5555: 0x115F}
+    assert app._node_desc_mfg_codes == table.entries
+
+
+async def test_node_desc_mfg_codes_address_reused(node_desc_app):
+    """An address taken over by another device is no longer answered with the code."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+
+    # The Aqara device left without telling us and its address was given out again
+    app.handle_join(0x1111, OTHER_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    assert table.entries == {}
+
+    # Packets from the address being attributed to the stale device change nothing
+    app.get_device(AQARA_IEEE).last_seen = time.time() + 10
+    app.handle_join(0x2222, XIAOMI_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    assert table.entries == {0x2222: 0x115F}
+
+    # And the other way around
+    other2_ieee = t.EUI64.convert("01:22:33:00:00:00:00:04")
+    app.handle_join(0x2222, other2_ieee, 0x0000)
+    app.handle_join(0x2222, XIAOMI_IEEE, 0x0000)
+    app.get_device(other2_ieee).last_seen = time.time() + 10
+    app._sync_node_desc_mfg_codes()
+    await _node_desc_synced(app)
+    assert table.entries == {0x2222: 0x115F}
+
+
+async def test_node_desc_mfg_codes_address_unknown_owner(node_desc_app):
+    """Without an announcement since startup, an Aqara device at the address counts."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.add_device(OTHER_IEEE, 0x1111)
+    app.add_device(AQARA_IEEE, 0x1111)
+    app._sync_node_desc_mfg_codes()
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F}
+
+
+async def test_node_desc_mfg_codes_ignored(node_desc_app):
+    """Announcements zigpy ignores, and invalid addresses, change nothing."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+
+    # Not a Zigbee device
+    app.devices[XIAOMI_IEEE] = MagicMock(nwk=0x2222, ieee=XIAOMI_IEEE)
+
+    # A Green Power sink announcing an alias at the device's address
+    app.handle_join(0x1111, t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"), 0x0000)
+    # An Aqara device announcing a broadcast address
+    app.handle_join(0xFFFD, t.EUI64.convert("54:ef:44:00:00:00:00:04"), 0x0000)
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F}
+
+
+async def test_node_desc_mfg_codes_removed(node_desc_app):
+    """A device removed without leaving is dropped with the next change."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+
+    app.devices.pop(AQARA_IEEE)
+    app._ezsp.nop = AsyncMock()
+
+    with patch.object(type(app._ezsp), "ezsp_version", PropertyMock(return_value=4)):
+        await app._watchdog_feed()
+
+    await _node_desc_synced(app)
+
+    assert table.entries == {}
+
+
+async def test_node_desc_mfg_codes_retry(node_desc_app):
+    """Failed updates are retried."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+
+    table.clear_failures.append(TimeoutError())
+    table.set_failures.append(
+        XncpStatusError("XNCP response error", status=XncpStatus.SL_STATUS_NOT_FOUND)
+    )
+
+    app.handle_join(0x2222, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    assert table.entries == {0x1111: 0x115F}
+
+    # The next sync, at the latest from the watchdog
+    app._sync_node_desc_mfg_codes()
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x2222: 0x115F}
+    assert app._node_desc_mfg_codes == table.entries
+
+
+@pytest.mark.parametrize(
+    "status", [XncpStatus.SL_STATUS_FULL, XncpStatus.EMBER_TABLE_FULL]
+)
+async def test_node_desc_mfg_codes_full(node_desc_app, caplog, status):
+    """A full list is logged once, and filled again when an entry is cleared."""
+    app = node_desc_app
+    table = app.node_desc_table
+    table.size = 1
+    table.full_status = status
+
+    with caplog.at_level(logging.WARNING):
+        app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+        app.handle_join(0x2222, XIAOMI_IEEE, 0x0000)
+        app.get_device(AQARA_IEEE).last_seen = 100
+        app.get_device(XIAOMI_IEEE).last_seen = 200
+        await _node_desc_synced(app)
+
+        app._sync_node_desc_mfg_codes()
+        await _node_desc_synced(app)
+
+    # The device seen last is listed
+    assert caplog.text.count("is full") == 1
+    assert table.entries == {0x2222: 0x115F}
+    assert app._node_desc_mfg_codes_task.done()
+
+    app.handle_leave(0x2222, XIAOMI_IEEE)
+    await _node_desc_synced(app)
+    assert table.entries == {0x1111: 0x115F}
+
+
+async def test_node_desc_mfg_codes_newest_first(node_desc_app):
+    """With a full list, the devices seen last are listed."""
+    app = node_desc_app
+    table = app.node_desc_table
+    table.size = 1
+
+    app.add_device(AQARA_IEEE, 0x1111).last_seen = 100
+    app.add_device(XIAOMI_IEEE, 0x2222).last_seen = 200
+    app._sync_node_desc_mfg_codes()
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x2222: 0x115F}
+
+
+async def test_node_desc_mfg_codes_unknown_outcome(node_desc_app):
+    """An entry the firmware may have set despite an error is cleared later."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    async def set_then_time_out(nwk: int, manufacturer_code: int) -> None:
+        table.entries[nwk] = manufacturer_code
+        raise TimeoutError()
+
+    app._ezsp.xncp_set_node_desc_mfg_code.side_effect = set_then_time_out
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    assert app._node_desc_mfg_codes == {0x1111: None}
+
+    app.handle_leave(0x1111, AQARA_IEEE)
+    await _node_desc_synced(app)
+
+    assert table.entries == {}
+    assert app._node_desc_mfg_codes == {}
+
+
+async def test_node_desc_mfg_codes_restart_running(node_desc_app):
+    """A sync still running when the network restarts is replaced."""
+    app = node_desc_app
+    table = app.node_desc_table
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_set(nwk: int, manufacturer_code: int) -> None:
+        started.set()
+        await release.wait()
+        table.entries[nwk] = manufacturer_code
+
+    app._ezsp.xncp_set_node_desc_mfg_code.side_effect = slow_set
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await started.wait()
+
+    app._ezsp.xncp_set_node_desc_mfg_code.side_effect = table.set
+    await app._restore_node_desc_mfg_codes()
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F}
+    assert app._node_desc_mfg_codes == {0x1111: 0x115F}
+
+
+async def test_node_desc_mfg_codes_retry_timer(node_desc_app):
+    """Failures are retried without the watchdog too, with one timer at a time."""
+    app = node_desc_app
+    table = app.node_desc_table
+    table.set_failures = [TimeoutError(), TimeoutError()]
+
+    with patch("bellows.zigbee.application.NODE_DESC_MFG_CODE_RETRY_DELAY", 0):
+        loop = asyncio.get_running_loop()
+
+        with patch.object(loop, "call_later", wraps=loop.call_later) as call_later:
+            app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+            await asyncio.sleep(0)
+            app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+            await _node_desc_synced(app)
+
+        assert len(call_later.mock_calls) == 1
+        assert table.entries == {}
+
+        await asyncio.sleep(0)
+        await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F}
+
+
+async def test_node_desc_mfg_codes_disconnect(node_desc_app):
+    """Disconnecting cancels a pending retry."""
+    app = node_desc_app
+    app.node_desc_table.set_failures.append(TimeoutError())
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    retry = app._node_desc_mfg_codes_retry
+    assert retry is not None
+
+    await app.disconnect()
+    assert retry.cancelled()
+    assert app._node_desc_mfg_codes_retry is None
+
+
+async def test_node_desc_mfg_codes_disconnect_during_sync(node_desc_app):
+    """A sync still running when disconnecting stops and schedules no retry."""
+    app = node_desc_app
+    started = asyncio.Event()
+
+    async def failing_set(nwk: int, manufacturer_code: int) -> None:
+        started.set()
+        await asyncio.sleep(0)
+        raise TimeoutError()
+
+    app._ezsp.xncp_set_node_desc_mfg_code.side_effect = failing_set
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await started.wait()
+
+    task = app._node_desc_mfg_codes_task
+    await app.disconnect()
+    await asyncio.wait([task])
+
+    assert task.cancelled()
+    assert app._node_desc_mfg_codes_retry is None
+
+
+async def test_node_desc_mfg_codes_restore_single_task(node_desc_app):
+    """A change right after the old sync stops starts no second sync."""
+    app = node_desc_app
+    table = app.node_desc_table
+    release = asyncio.Event()
+    real_wait = asyncio.wait
+    syncs = []
+
+    async def blocked_set(nwk: int, manufacturer_code: int) -> None:
+        await release.wait()
+
+    async def wait_then_join(tasks, *args, **kwargs):
+        result = await real_wait(tasks, *args, **kwargs)
+        # A callback running before the restore resumes
+        app.handle_join(0x2222, XIAOMI_IEEE, 0x0000)
+        syncs.append(app._node_desc_mfg_codes_task)
+        return result
+
+    app._ezsp.xncp_set_node_desc_mfg_code.side_effect = blocked_set
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await asyncio.sleep(0)
+    old_task = app._node_desc_mfg_codes_task
+
+    app._ezsp.xncp_set_node_desc_mfg_code.side_effect = table.set
+
+    with patch("asyncio.wait", wait_then_join):
+        await app._restore_node_desc_mfg_codes()
+
+    # The join only marked the list dirty
+    assert syncs == [old_task]
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F, 0x2222: 0x115F}
+    assert app._node_desc_mfg_codes == table.entries
+
+
+async def test_node_desc_mfg_codes_no_feature(node_desc_app):
+    """Without the firmware feature, nothing is sent."""
+    app = node_desc_app
+    app._ezsp._xncp_features = FirmwareFeatures.NONE
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+
+    assert app._ezsp.xncp_set_node_desc_mfg_code.mock_calls == []
+    assert app._node_desc_mfg_codes_task is None
+
+
+async def test_node_desc_mfg_codes_disconnected(node_desc_app):
+    """A sync queued before a disconnect stops."""
+    app = node_desc_app
+    ezsp = app._ezsp
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    app._ezsp = None
+    await _node_desc_synced(app)
+
+    assert ezsp.xncp_set_node_desc_mfg_code.mock_calls == []
+
+    # Also when an entry would be cleared
+    app._ezsp = ezsp
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    app.handle_leave(0x1111, AQARA_IEEE)
+    app._ezsp = None
+    await _node_desc_synced(app)
+
+    assert ezsp.xncp_clear_node_desc_mfg_code.mock_calls == []
+
+    # And when the whole list would be cleared
+    app._ezsp = ezsp
+    await app._restore_node_desc_mfg_codes()
+    app._ezsp = None
+    await _node_desc_synced(app)
+
+    assert ezsp.xncp_clear_all_node_desc_mfg_codes.mock_calls == []
+
+
+async def test_node_desc_mfg_codes_restart(node_desc_app):
+    """Restarting the network sends the whole list again."""
+    app = node_desc_app
+    table = app.node_desc_table
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+    table.entries.clear()  # The NCP was reset
+
+    app.add_device(XIAOMI_IEEE, 0x2222)
+    await app._restore_node_desc_mfg_codes()
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F, 0x2222: 0x115F}
+
+
+async def test_node_desc_mfg_codes_restart_while_full(node_desc_app):
+    """A join while a full-list sync is being stopped doesn't leave it stuck full."""
+    app = node_desc_app
+    table = app.node_desc_table
+    table.size = 1
+    started = asyncio.Event()
+
+    app.handle_join(0x1111, AQARA_IEEE, 0x0000)
+    await _node_desc_synced(app)
+
+    async def slow_full_set(nwk: int, manufacturer_code: int) -> None:
+        started.set()
+        await asyncio.sleep(0)
+        await table.set(nwk, manufacturer_code)
+
+    app._ezsp.xncp_set_node_desc_mfg_code.side_effect = slow_full_set
+    app.handle_join(0x2222, XIAOMI_IEEE, 0x0000)
+    app.get_device(XIAOMI_IEEE).last_seen = 1  # The listed device stays first
+    await started.wait()
+
+    restore = asyncio.create_task(app._restore_node_desc_mfg_codes())
+    await asyncio.sleep(0)
+    app.handle_join(0x3333, OTHER_IEEE, 0x0000)
+    await restore
+    await _node_desc_synced(app)
+
+    assert table.entries == {0x1111: 0x115F}
+    assert app._node_desc_mfg_codes == table.entries
+
+    # Not stuck: the next device is listed once an entry is cleared
+    app.handle_leave(0x1111, AQARA_IEEE)
+    await _node_desc_synced(app)
+    assert table.entries == {0x2222: 0x115F}

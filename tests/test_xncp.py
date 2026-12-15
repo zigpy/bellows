@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
-from bellows.exception import InvalidCommandError
+from bellows.exception import InvalidCommandError, XncpStatusError
 from bellows.ezsp import EZSP, xncp
 import bellows.types as t
 
@@ -368,3 +368,58 @@ async def test_xncp_set_led_state(ezsp_f: EZSP) -> None:
             ).serialize()
         )
     ]
+
+
+async def test_xncp_set_node_desc_mfg_code(ezsp_f: EZSP) -> None:
+    """Test XNCP set_node_desc_mfg_code."""
+    ezsp_f._mock_commands["customFrame"] = customFrame = AsyncMock(
+        return_value=[
+            t.EmberStatus.SUCCESS,
+            xncp.XncpCommand.from_payload(xncp.SetNodeDescMfgCodeRsp()).serialize(),
+        ]
+    )
+
+    await ezsp_f.xncp_set_node_desc_mfg_code(nwk=0x1234, manufacturer_code=0x115F)
+    assert customFrame.mock_calls == [call(b"\x0a\x00\x00" + b"\x34\x12\x5f\x11")]
+
+
+async def test_xncp_clear_node_desc_mfg_codes(ezsp_f: EZSP) -> None:
+    """Test XNCP clearing one device's code and every device's."""
+    ezsp_f._mock_commands["customFrame"] = customFrame = AsyncMock(
+        return_value=[
+            t.EmberStatus.SUCCESS,
+            xncp.XncpCommand.from_payload(xncp.ClearNodeDescMfgCodeRsp()).serialize(),
+        ]
+    )
+
+    await ezsp_f.xncp_clear_node_desc_mfg_code(nwk=0x1234)
+    await ezsp_f.xncp_clear_all_node_desc_mfg_codes()
+    assert customFrame.mock_calls == [
+        call(b"\x0b\x00\x00" + b"\x34\x12"),
+        call(b"\x0b\x00\x00" + b"\xff\xff"),
+    ]
+
+    # 0xFFFF would clear every device
+    with pytest.raises(ValueError):
+        await ezsp_f.xncp_clear_node_desc_mfg_code(nwk=0xFFFF)
+
+    assert len(customFrame.mock_calls) == 2
+
+
+async def test_xncp_set_node_desc_mfg_code_full(ezsp_f: EZSP) -> None:
+    """The firmware's list is full."""
+    ezsp_f._mock_commands["customFrame"] = AsyncMock(
+        return_value=[
+            t.EmberStatus.SUCCESS,
+            xncp.XncpCommand(
+                command_id=xncp.XncpCommandId.SET_NODE_DESC_MFG_CODE_RSP,
+                status=xncp.XncpStatus.SL_STATUS_FULL,
+                payload=xncp.SetNodeDescMfgCodeRsp(),
+            ).serialize(),
+        ]
+    )
+
+    with pytest.raises(XncpStatusError) as exc_info:
+        await ezsp_f.xncp_set_node_desc_mfg_code(nwk=0x1234, manufacturer_code=0x115F)
+
+    assert exc_info.value.status == xncp.XncpStatus.SL_STATUS_FULL

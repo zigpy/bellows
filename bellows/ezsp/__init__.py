@@ -24,6 +24,7 @@ from bellows.exception import (
     InvalidCommandPayload,
     InvalidTxPower,
     PayloadTooLongError,
+    XncpStatusError,
 )
 from bellows.ezsp import xncp
 from bellows.ezsp.config import DEFAULT_CONFIG, RuntimeConfig, ValueConfig
@@ -838,7 +839,9 @@ class EZSP:
         LOGGER.debug("Received XNCP frame: %s", rsp_frame)
 
         if rsp_frame.status != xncp.XncpStatus.OK:
-            raise InvalidCommandError(f"XNCP response error: {rsp_frame.status}")
+            raise XncpStatusError(
+                f"XNCP response error: {rsp_frame.status}", status=rsp_frame.status
+            )
 
         return rsp_frame.payload
 
@@ -857,6 +860,28 @@ class EZSP:
                 source_route=route,
             )
         )
+
+    async def xncp_set_node_desc_mfg_code(
+        self, nwk: t.NWK, manufacturer_code: int
+    ) -> None:
+        """Answer the device's Node_Desc_req with its own manufacturer code."""
+        await self.send_xncp_frame(
+            xncp.SetNodeDescMfgCodeReq(
+                nwk=nwk, manufacturer_code=t.uint16_t(manufacturer_code)
+            )
+        )
+
+    async def xncp_clear_node_desc_mfg_code(self, nwk: t.NWK) -> None:
+        """Answer the device's Node_Desc_req with the default code again."""
+        # The firmware reads 0xFFFF as every device
+        if nwk >= 0xFFF8:
+            raise ValueError(f"Not a device address: 0x{nwk:04X}")
+
+        await self.send_xncp_frame(xncp.ClearNodeDescMfgCodeReq(nwk=nwk))
+
+    async def xncp_clear_all_node_desc_mfg_codes(self) -> None:
+        """Answer every device's Node_Desc_req with the default code again."""
+        await self.send_xncp_frame(xncp.ClearNodeDescMfgCodeReq(nwk=t.NWK(0xFFFF)))
 
     def xncp_prepare_unicast(
         self,

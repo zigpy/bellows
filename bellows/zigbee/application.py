@@ -42,9 +42,10 @@ from bellows.exception import (
     InvalidTxPower,
     PayloadTooLongError,
     StackAlreadyRunning,
+    XncpStatusError,
 )
 import bellows.ezsp
-from bellows.ezsp.xncp import FirmwareFeatures
+from bellows.ezsp.xncp import FirmwareFeatures, XncpStatus
 import bellows.multicast
 import bellows.types as t
 from bellows.zigbee import repairs
@@ -70,6 +71,7 @@ EZSP_COUNTERS_CLEAR_IN_WATCHDOG_PERIODS = 180
 EZSP_DEFAULT_RADIUS = 0
 EZSP_MULTICAST_NON_MEMBER_RADIUS = 3
 MFG_ID_RESET_DELAY = 180
+NODE_DESC_MFG_CODE_RETRY_DELAY = 60
 RESET_ATTEMPT_BACKOFF_TIME = 5
 NETWORK_UP_TIMEOUT_S = 10
 MAX_WATCHDOG_FAILURES = 4
@@ -132,6 +134,19 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         self._ezsp = None
         self._multicast = None
         self._mfg_id_task: asyncio.Task | None = None
+
+        # The manufacturer codes the firmware answers Node_Desc_req with, per address.
+        # `None` if a command's outcome is unknown.
+        self._node_desc_mfg_codes: dict[t.NWK, int | None] = {}
+        self._node_desc_mfg_codes_owners: dict[t.NWK, t.EUI64] = {}
+        self._node_desc_mfg_codes_left: set[t.EUI64] = set()
+        self._node_desc_mfg_codes_clear_all = False
+        self._node_desc_mfg_codes_full = False
+        self._node_desc_mfg_codes_dirty = False
+        self._node_desc_mfg_codes_task: asyncio.Task | None = None
+        self._node_desc_mfg_codes_retry: asyncio.TimerHandle | None = None
+        self._node_desc_mfg_codes_restoring = False
+        self._node_desc_mfg_codes_warned = False
         self._join_window: JoinWindow | None = None
         self._join_window_lock = asyncio.Lock()
         self._pending_requests = {}
@@ -339,6 +354,8 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         backup = self.backups.most_recent_backup()
         if backup is not None:
             await self._restore_route_table(backup.network_info.route_table)
+
+        await self._restore_node_desc_mfg_codes()
 
     async def _restore_route_table(self, route_table: dict[t.NWK, t.NWK]) -> None:
         if FirmwareFeatures.RESTORE_ROUTE_TABLE not in self._ezsp._xncp_features:
@@ -641,6 +658,7 @@ class ControllerApplication(zigpy.application.ControllerApplication):
 
         await self._ensure_network_running()
 
+        await self._restore_node_desc_mfg_codes()
         await self._restore_route_table(network_info.route_table)
 
     async def reset_network_info(self):
@@ -672,6 +690,11 @@ class ControllerApplication(zigpy.application.ControllerApplication):
     async def disconnect(self):
         # TODO: how do you shut down the stack?
         self.controller_event.clear()
+        self._cancel_node_desc_mfg_codes_retry()
+
+        if self._node_desc_mfg_codes_task is not None:
+            self._node_desc_mfg_codes_task.cancel()
+
         if self._ezsp is not None:
             await self._ezsp.disconnect()
             self._ezsp = None
@@ -1026,6 +1049,8 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             # no point in handling the join if it was denied
             return
 
+        # Firmware with `NODE_DESC_MFG_CODE` lists the device only once it announces
+        # itself, so its requests while joining still need the code set for everyone
         mfg_id = IEEE_PREFIX_MFG_ID.get(str(ieee)[:8].upper())
 
         if mfg_id is not None:
@@ -1044,6 +1069,223 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         await self._ezsp.setManufacturerCode(code=mfg_id)
         await asyncio.sleep(MFG_ID_RESET_DELAY)
         await self._ezsp.setManufacturerCode(code=DEFAULT_MFG_ID)
+
+    def handle_join(
+        self,
+        nwk: t.NWK,
+        ieee: t.EUI64,
+        parent_nwk: t.NWK,
+        *,
+        handle_rejoin: bool = True,
+    ) -> None:
+        super().handle_join(nwk, ieee, parent_nwk, handle_rejoin=handle_rejoin)
+
+        device = self.devices.get(ieee)
+
+        # The device that announced an address last owns it
+        if isinstance(device, zigpy.device.ZigbeeDevice) and device.nwk == nwk:
+            self._node_desc_mfg_codes_owners[t.NWK(nwk)] = device.ieee
+            self._node_desc_mfg_codes_left.discard(device.ieee)
+
+        self._sync_node_desc_mfg_codes()
+
+    def handle_leave(self, nwk: t.NWK, ieee: t.EUI64) -> None:
+        super().handle_leave(nwk, ieee)
+
+        # Until it announces itself again, also after an address conflict
+        self._node_desc_mfg_codes_left.add(ieee)
+        self._sync_node_desc_mfg_codes()
+
+    async def _restore_node_desc_mfg_codes(self) -> None:
+        """Tell the firmware which devices to answer with their own manufacturer code.
+
+        Some devices, Aqara ones included, check the manufacturer code in the
+        coordinator's node descriptor again long after joining and stop working if it
+        isn't theirs. The firmware keeps its list in RAM only.
+        """
+        # A sync left over from before a reset would record a stale list. Changes made
+        # while it stops only mark the list dirty, the sync below picks them up.
+        self._cancel_node_desc_mfg_codes_retry()
+        self._node_desc_mfg_codes_restoring = True
+
+        try:
+            task = self._node_desc_mfg_codes_task
+
+            if task is not None:
+                task.cancel()
+                await asyncio.wait([task])
+        finally:
+            self._node_desc_mfg_codes_restoring = False
+
+        self._node_desc_mfg_codes_task = None
+        self._node_desc_mfg_codes.clear()
+        self._node_desc_mfg_codes_full = False
+
+        # The list is empty after an NCP reset, but not after a network restart
+        self._node_desc_mfg_codes_clear_all = True
+        self._sync_node_desc_mfg_codes()
+
+    def _cancel_node_desc_mfg_codes_retry(self) -> None:
+        if self._node_desc_mfg_codes_retry is not None:
+            self._node_desc_mfg_codes_retry.cancel()
+            self._node_desc_mfg_codes_retry = None
+
+    def _wanted_node_desc_mfg_codes(self) -> list[tuple[t.NWK, int]]:
+        """The manufacturer code to answer each address with, latest devices first."""
+        self._node_desc_mfg_codes_left &= self.devices.keys()
+        devices: dict[t.NWK, list[zigpy.device.ZigbeeDevice]] = {}
+
+        for device in self.devices.values():
+            if (
+                isinstance(device, zigpy.device.ZigbeeDevice)
+                and device.ieee not in self._node_desc_mfg_codes_left
+                and device.nwk < zigpy.types.BroadcastAddress.RESERVED_FFF8
+            ):
+                devices.setdefault(t.NWK(device.nwk), []).append(device)
+
+        # Forget owners that have moved on
+        self._node_desc_mfg_codes_owners = {
+            nwk: ieee
+            for nwk, ieee in self._node_desc_mfg_codes_owners.items()
+            if any(device.ieee == ieee for device in devices.get(nwk, []))
+        }
+
+        wanted = []
+
+        for nwk, candidates in devices.items():
+            # A device that left without telling us keeps its address in the database
+            owner = self._node_desc_mfg_codes_owners.get(nwk)
+            owners = [d for d in candidates if d.ieee == owner] or candidates
+
+            for device in owners:
+                mfg_id = IEEE_PREFIX_MFG_ID.get(str(device.ieee)[:8].upper())
+
+                if mfg_id is not None:
+                    wanted.append((nwk, mfg_id, device.last_seen or 0))
+                    break
+
+        wanted.sort(key=lambda entry: entry[2], reverse=True)
+
+        return [(nwk, mfg_id) for nwk, mfg_id, _ in wanted]
+
+    def _sync_node_desc_mfg_codes(self) -> None:
+        """Bring the firmware's list up to date with the known devices."""
+        if (
+            self._ezsp is None
+            or FirmwareFeatures.NODE_DESC_MFG_CODE not in self._ezsp._xncp_features
+        ):
+            return
+
+        self._node_desc_mfg_codes_dirty = True
+
+        if self._node_desc_mfg_codes_restoring:
+            return
+
+        if (
+            self._node_desc_mfg_codes_task is None
+            or self._node_desc_mfg_codes_task.done()
+        ):
+            self._cancel_node_desc_mfg_codes_retry()
+            self._node_desc_mfg_codes_task = self.create_task(
+                self._sync_node_desc_mfg_codes_task(), "node_desc_mfg_codes"
+            )
+
+    async def _sync_node_desc_mfg_codes_task(self) -> None:
+        ok = True
+
+        # Changes made while a sync runs are picked up by another pass
+        while self._node_desc_mfg_codes_dirty:
+            self._node_desc_mfg_codes_dirty = False
+            ok = await self._sync_node_desc_mfg_codes_once()
+
+        if not ok and self._ezsp is not None:
+            self._node_desc_mfg_codes_retry = asyncio.get_running_loop().call_later(
+                NODE_DESC_MFG_CODE_RETRY_DELAY, self._sync_node_desc_mfg_codes
+            )
+
+    async def _sync_node_desc_mfg_codes_once(self) -> bool:
+        """Send the differences to the firmware. Returns False if any failed."""
+        listed = self._node_desc_mfg_codes
+
+        if self._node_desc_mfg_codes_clear_all:
+            if self._ezsp is None:
+                return True
+
+            try:
+                await self._ezsp.xncp_clear_all_node_desc_mfg_codes()
+            except Exception as exc:
+                # Nothing is listed until this works
+                log = (
+                    LOGGER.debug if self._node_desc_mfg_codes_warned else LOGGER.warning
+                )
+                log("Failed to clear the manufacturer codes: %r", exc)
+                self._node_desc_mfg_codes_warned = True
+                return False
+
+            self._node_desc_mfg_codes_clear_all = False
+            self._node_desc_mfg_codes_warned = False
+            self._node_desc_mfg_codes_full = False
+            listed.clear()
+
+        wanted = self._wanted_node_desc_mfg_codes()
+        wanted_nwks = {nwk for nwk, _ in wanted}
+        ok = True
+
+        for nwk in [nwk for nwk in listed if nwk not in wanted_nwks]:
+            if self._ezsp is None:
+                return True
+
+            try:
+                await self._ezsp.xncp_clear_node_desc_mfg_code(nwk)
+            except Exception as exc:
+                LOGGER.debug("Failed to clear the code for 0x%04X: %r", nwk, exc)
+                ok = False
+            else:
+                listed.pop(nwk, None)
+                self._node_desc_mfg_codes_full = False
+
+        for nwk, mfg_id in wanted:
+            if listed.get(nwk) == mfg_id:
+                continue
+
+            # A full list stays full until an entry is cleared
+            if self._node_desc_mfg_codes_full or self._ezsp is None:
+                break
+
+            try:
+                await self._ezsp.xncp_set_node_desc_mfg_code(nwk, mfg_id)
+            except XncpStatusError as exc:
+                if exc.status not in (
+                    XncpStatus.SL_STATUS_FULL,
+                    XncpStatus.EMBER_TABLE_FULL,
+                ):
+                    LOGGER.debug(
+                        "Failed to set the code for 0x%04X to 0x%04X: %r",
+                        nwk,
+                        mfg_id,
+                        exc,
+                    )
+                    ok = False
+                    continue
+
+                LOGGER.warning(
+                    "The firmware's list of %d devices to answer with their own"
+                    " manufacturer code is full",
+                    len(listed),
+                )
+                self._node_desc_mfg_codes_full = True
+            except Exception as exc:
+                LOGGER.debug(
+                    "Failed to set the code for 0x%04X to 0x%04X: %r", nwk, mfg_id, exc
+                )
+                ok = False
+
+                # The firmware may have set it anyway, clear it if it's not wanted later
+                listed.setdefault(nwk, None)
+            else:
+                listed[nwk] = mfg_id
+
+        return ok
 
     async def energy_scan(
         self, channels: t.Channels, duration_exp: int, count: int
@@ -1624,6 +1866,9 @@ class ControllerApplication(zigpy.application.ControllerApplication):
                 raise
         else:
             self._watchdog_failures = 0
+
+        # Picks up devices removed without leaving the network
+        self._sync_node_desc_mfg_codes()
 
     async def _get_free_buffers(self) -> int | None:
         status, value = await self._ezsp.getValue(
