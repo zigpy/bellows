@@ -2,6 +2,7 @@
 
 import asyncio
 import binascii
+import contextlib
 
 import click
 import zigpy.config
@@ -102,16 +103,22 @@ def devices(ctx, database):
         for cluster_id, cluster in clusters:
             click.echo(f"        {cluster.name} ({cluster_id})")
 
-    loop = asyncio.get_event_loop()
     config = {
         zigpy.config.CONF_DATABASE: database,
         bellows.config.CONF_DEVICE: {bellows.config.CONF_DEVICE_PATH: "/dev/null"},
     }
-    config = bellows.config.CONFIG_SCHEMA(config)
-    app = loop.run_until_complete(
-        bellows.zigbee.application.ControllerApplication.new(config, start_radio=False)
-    )
-    for ieee, dev in app.devices.items():
+
+    async def load_devices():
+        app = await bellows.zigbee.application.ControllerApplication.new(
+            config, start_radio=False
+        )
+        try:
+            return list(app.devices.items())
+        finally:
+            with contextlib.suppress(Exception):
+                await app.shutdown()
+
+    for ieee, dev in asyncio.run(load_devices()):
         click.echo("Device:")
         click.echo(f"  NWK: 0x{dev.nwk:04x}")
         click.echo(f"  IEEE: {ieee}")

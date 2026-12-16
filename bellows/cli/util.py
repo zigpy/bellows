@@ -35,8 +35,7 @@ class ZigbeeNodeParamType(click.ParamType):
 def background(f):
     @functools.wraps(f)
     def inner(*args, **kwargs):
-        loop = asyncio.get_event_loop()
-        loop.run_until_complete(f(*args, **kwargs))
+        asyncio.run(f(*args, **kwargs))
 
     return inner
 
@@ -68,8 +67,7 @@ def app(f, app_startup=True, extra_config=None):
 
     @functools.wraps(f)
     def inner(*args, **kwargs):
-        loop = asyncio.get_event_loop()
-        loop.run_until_complete(async_inner(*args, **kwargs))
+        asyncio.run(async_inner(*args, **kwargs))
 
     return inner
 
