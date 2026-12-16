@@ -590,14 +590,19 @@ class ControllerApplication(zigpy.application.ControllerApplication):
 
         await ezsp.write_link_keys(network_info.key_table)
 
+        tx_power = network_info.tx_power
+
+        # Older versions read the signed TX power as unsigned: -5 dBm was backed up as
+        # 251. No radio transmits at 128 dBm or more, so such a value is negative.
+        if tx_power is not None and 127 < tx_power <= 255:
+            tx_power -= 256
+
         # Set the network settings
         parameters = t.EmberNetworkParameters()
         parameters.panId = t.EmberPanId(network_info.pan_id)
         parameters.extendedPanId = t.EUI64(network_info.extended_pan_id)
         parameters.radioTxPower = (
-            t.uint8_t(network_info.tx_power)
-            if network_info.tx_power is not None
-            else DEFAULT_TX_POWER
+            t.int8s(tx_power) if tx_power is not None else DEFAULT_TX_POWER
         )
         parameters.radioChannel = t.uint8_t(network_info.channel)
         parameters.joinMethod = t.EmberJoinMethod.USE_MAC_ASSOCIATION
@@ -620,7 +625,7 @@ class ControllerApplication(zigpy.application.ControllerApplication):
                 DEFAULT_TX_POWER,
             )
             await ezsp.formNetwork(
-                parameters=parameters.replace(radioTxPower=t.uint8_t(DEFAULT_TX_POWER))
+                parameters=parameters.replace(radioTxPower=t.int8s(DEFAULT_TX_POWER))
             )
 
         # Write NWK update ID to NVRAM after network formation. This is needed because
