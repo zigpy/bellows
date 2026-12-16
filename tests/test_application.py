@@ -2873,6 +2873,52 @@ async def test_write_network_info_with_none_tx_power(
     ]
 
 
+async def test_load_network_info_negative_tx_power(
+    app: ControllerApplication,
+    ieee: zigpy_t.EUI64,
+) -> None:
+    """Test that a negative TX power from the NCP is read as negative dBm."""
+    (_, node_type, nwk_params) = app._ezsp._protocol.getNetworkParameters.return_value
+
+    # The NCP sends `radioTxPower` as an `int8_t`: -5 dBm is 0xFB on the wire
+    data = bytearray(nwk_params.serialize())
+    data[10] = 0xFB
+    nwk_params, rest = t.EmberNetworkParameters.deserialize(bytes(data))
+    assert not rest
+
+    app._ezsp._protocol.getNetworkParameters.return_value = [
+        t.EmberStatus.SUCCESS,
+        node_type,
+        nwk_params,
+    ]
+
+    await app.load_network_info(load_devices=False)
+
+    assert app.state.network_info.tx_power == -5
+
+
+# Older versions backed up -5 dBm as 251
+@pytest.mark.parametrize("tx_power", [-5, 251])
+async def test_write_network_info_negative_tx_power(
+    app: ControllerApplication,
+    ieee: zigpy_t.EUI64,
+    zigpy_backup: zigpy.backups.NetworkBackup,
+    tx_power: int,
+) -> None:
+    """Test that a backup with a negative TX power can be written."""
+    network_info = zigpy_backup.network_info.replace(tx_power=tx_power)
+
+    with patch.object(app, "_reset"):
+        await app.write_network_info(
+            node_info=zigpy_backup.node_info,
+            network_info=network_info,
+        )
+
+    (form_call,) = app._ezsp._protocol.formNetwork.mock_calls
+    assert form_call.kwargs["parameters"].radioTxPower == -5
+    assert form_call.kwargs["parameters"].serialize()[10] == 0xFB
+
+
 async def test_write_network_info_restores_route_table(
     app: ControllerApplication,
     ieee: zigpy_t.EUI64,
