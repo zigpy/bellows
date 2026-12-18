@@ -104,9 +104,18 @@ async def setup(dev, baudrate, cbh=None, configure=True):
 
 
 async def setup_application(app_config, startup=True):
-    app = await bellows.zigbee.application.ControllerApplication.new(
-        app_config, start_radio=startup
-    )
+    # What `ControllerApplication.new(app_config, start_radio=startup)` does, but shut
+    # down again when loading the database or starting the radio fails: `new()` leaves
+    # the database open then, and its worker thread keeps the process from exiting
+    app = bellows.zigbee.application.ControllerApplication(app_config)
+    try:
+        await app._load_db()
+        if startup:
+            await app.startup()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await app.shutdown()
+        raise
     return app
 
 

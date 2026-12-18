@@ -1,12 +1,11 @@
 import asyncio
-import contextlib
 import signal
-import sqlite3
 import threading
 from unittest.mock import AsyncMock, MagicMock
 
 from click.testing import CliRunner
 import pytest
+import zigpy.appdb
 import zigpy.endpoint
 
 import bellows.cli
@@ -196,29 +195,33 @@ def test_config_disconnects(no_current_event_loop, monkeypatch, args, exit_code)
     assert ezsp.disconnect.await_count == 1
 
 
-def test_devices_closes_database_when_loading_fails(no_current_event_loop, tmp_path):
-    database = tmp_path / "zigbee.db"
-
-    async def populate():
+def _new_database(path):
+    async def create():
         app = await bellows.zigbee.application.ControllerApplication.new(
-            {"database_path": str(database), "device": {"path": "/dev/null"}},
+            {"database_path": str(path), "device": {"path": "/dev/null"}},
             start_radio=False,
         )
         await app.shutdown()
 
-    asyncio.run(populate())
+    asyncio.run(create())
 
-    # A device row with an invalid status makes loading the database fail
-    with contextlib.closing(sqlite3.connect(database)) as conn:
-        (table,) = conn.execute(
-            "SELECT name FROM sqlite_master"
-            " WHERE type = 'table' AND name LIKE 'zigbee_devices%'"
-        ).fetchone()
-        conn.execute(
-            f"INSERT INTO {table} VALUES (?, ?, ?, ?)",
-            ("00:11:22:33:44:55:66:77", 0x1234, 99, 0),
-        )
-        conn.commit()
+
+def _assert_no_new_threads(threads_before):
+    # The database's and the serial connection's worker threads are not daemons: left
+    # running, they would keep the process from exiting
+    for thread in set(threading.enumerate()) - threads_before:
+        thread.join(timeout=5)
+        assert thread.daemon or not thread.is_alive(), thread
+
+
+def test_devices_closes_database_when_loading_fails(
+    no_current_event_loop, monkeypatch, tmp_path
+):
+    database = tmp_path / "zigbee.db"
+    _new_database(database)
+    monkeypatch.setattr(
+        zigpy.appdb.PersistingListener, "load", AsyncMock(side_effect=ValueError)
+    )
 
     threads_before = set(threading.enumerate())
     result = CliRunner().invoke(
@@ -226,9 +229,28 @@ def test_devices_closes_database_when_loading_fails(no_current_event_loop, tmp_p
     )
 
     assert isinstance(result.exception, ValueError)
+    _assert_no_new_threads(threads_before)
 
-    # The database's worker thread is not a daemon: left running, it would keep the
-    # process from exiting
-    for thread in set(threading.enumerate()) - threads_before:
-        thread.join(timeout=5)
-        assert thread.daemon or not thread.is_alive(), thread
+
+@pytest.mark.parametrize("fail_in", ["load", "startup"])
+def test_app_command_closes_database_when_startup_fails(
+    no_current_event_loop, monkeypatch, tmp_path, fail_in
+):
+    database = tmp_path / "zigbee.db"
+    _new_database(database)
+    if fail_in == "load":
+        monkeypatch.setattr(
+            zigpy.appdb.PersistingListener, "load", AsyncMock(side_effect=ValueError)
+        )
+        expected = ValueError
+    else:
+        # The real failure for a missing or busy port
+        expected = OSError
+
+    threads_before = set(threading.enumerate())
+    result = CliRunner().invoke(
+        main, ["-d", "/dev/null", "permit", "-D", str(database)]
+    )
+
+    assert isinstance(result.exception, expected), result.exception
+    _assert_no_new_threads(threads_before)
