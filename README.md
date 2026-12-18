@@ -96,7 +96,7 @@ $ bellows zcl 00:0d:6f:00:05:7d:2d:34 1 1026 read_attribute 0
 
 #### Network backup and restore
 
-Use zigpy-cli's [network backup](https://github.com/zigpy/zigpy-cli#network-backup) and [network restore](https://github.com/zigpy/zigpy-cli#network-restore) commands. Restoring a backup onto a different adapter also writes the backup's IEEE address to the new adapter. Firmware that cannot rewrite that address allows it to be written only once, so bellows then refuses the restore unless the backup was made with zigpy-cli's `backup --i-understand-i-can-update-eui64-only-once-and-i-still-want-to-do-it` option.
+Use zigpy-cli's [network backup](https://github.com/zigpy/zigpy-cli#network-backup) and [network restore](https://github.com/zigpy/zigpy-cli#network-restore) commands. Restoring a backup onto a different adapter also writes the backup's IEEE address to the new adapter. Firmware that cannot rewrite that address can write it only once, so bellows then refuses the restore unless the backup was made with zigpy-cli's `backup --i-understand-i-can-update-eui64-only-once-and-i-still-want-to-do-it` option. If the address was already written once, or the firmware cannot write it at all, bellows refuses the restore even with that option: the adapter then needs firmware that can rewrite the address.
 
 ## Configuration
 
