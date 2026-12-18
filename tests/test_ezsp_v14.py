@@ -799,3 +799,65 @@ async def test_send_broadcast_with_alias(ezsp_f) -> None:
             message=b"hello",
         )
     ]
+
+
+async def test_read_link_keys(ezsp_f) -> None:
+    """Link keys are parsed from the v14+ `exportLinkKeyByIndex` response layout."""
+
+    def export_link_key_by_index(index: int) -> list:
+        if index == 0:
+            status = t.sl_Status.OK
+            eui64 = t.EUI64.convert("CC:CC:CC:FF:FE:E6:8E:CA")
+            key = t.KeyData.convert("857C05003E761AF9689A49416A605C76")
+            tx_counter, rx_counter = 3792973670, 1083290572
+        else:
+            status = t.sl_Status.NOT_FOUND
+            eui64 = t.EUI64.convert("00:00:00:00:00:00:00:00")
+            key = t.KeyData.convert("00000000000000000000000000000000")
+            tx_counter, rx_counter = 0, 0
+
+        # The NCP sends the status first, then the context, the key and its metadata
+        data = (
+            status.serialize()
+            + t.SecurityManagerContextV13(
+                core_key_type=t.SecurityManagerKeyType.APP_LINK,
+                key_index=index,
+                derived_type=t.SecurityManagerDerivedKeyTypeV13.NONE,
+                eui64=eui64,
+                multi_network_index=0,
+                flags=t.SecurityManagerContextFlags.KEY_INDEX_IS_VALID,
+                psa_key_alg_permission=0,
+            ).serialize()
+            + key.serialize()
+            + t.SecurityManagerAPSKeyMetadata(
+                bitmask=(
+                    t.EmberKeyStructBitmask.KEY_IS_AUTHORIZED
+                    | t.EmberKeyStructBitmask.KEY_HAS_PARTNER_EUI64
+                    | t.EmberKeyStructBitmask.KEY_HAS_INCOMING_FRAME_COUNTER
+                    | t.EmberKeyStructBitmask.KEY_HAS_OUTGOING_FRAME_COUNTER
+                ),
+                outgoing_frame_counter=tx_counter,
+                incoming_frame_counter=rx_counter,
+                ttl_in_seconds=0,
+            ).serialize()
+        )
+
+        _, _, rx_schema = ezsp_f.COMMANDS["exportLinkKeyByIndex"]
+        result, rest = t.deserialize_dict(data, rx_schema)
+        assert rest == b""
+
+        return list(result.values())
+
+    ezsp_f.exportLinkKeyByIndex.side_effect = export_link_key_by_index
+    ezsp_f.getConfigurationValue.return_value = (t.sl_Status.OK, 3)
+
+    link_keys = [key async for key in ezsp_f.read_link_keys()]
+    assert link_keys == [
+        zigpy.state.Key(
+            key=t.KeyData.convert("857C05003E761AF9689A49416A605C76"),
+            tx_counter=3792973670,
+            rx_counter=1083290572,
+            seq=0,
+            partner_ieee=t.EUI64.convert("CC:CC:CC:FF:FE:E6:8E:CA"),
+        ),
+    ]
