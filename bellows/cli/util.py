@@ -95,7 +95,15 @@ async def setup(dev, baudrate, cbh=None, configure=True):
     }
 
     app = bellows.zigbee.application.ControllerApplication(app_config)
-    await app.connect()
+    try:
+        await app.connect()
+    except BaseException:
+        # `connect()` disconnects again when it fails, but not when it is cancelled, as
+        # Ctrl-C does during the radio reset: then the serial worker thread would keep
+        # the process from exiting
+        with contextlib.suppress(Exception):
+            await app.disconnect()
+        raise
 
     if cbh:
         app._ezsp.add_callback(cbh)

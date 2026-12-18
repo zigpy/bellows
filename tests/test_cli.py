@@ -254,3 +254,37 @@ def test_app_command_closes_database_when_startup_fails(
 
     assert isinstance(result.exception, expected), result.exception
     _assert_no_new_threads(threads_before)
+
+
+@pytest.mark.parametrize(
+    "args", [["config", "5"], ["tone", "-c", "15", "-p", "0"], ["info"]]
+)
+def test_setup_disconnects_on_interrupt_during_connect(
+    no_current_event_loop, monkeypatch, args
+):
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("asyncio.run only handles SIGINT in the main thread")
+
+    previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    ezsp = MagicMock()
+    ezsp.disconnect = AsyncMock()
+
+    async def connect(self):
+        # Ctrl-C while the radio is being reset: the port is open, `connect()` hasn't
+        # returned yet
+        self._ezsp = ezsp
+        signal.raise_signal(signal.SIGINT)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(
+        bellows.zigbee.application.ControllerApplication, "connect", connect
+    )
+
+    try:
+        result = CliRunner().invoke(main, ["-d", "/dev/null", *args])
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+    assert not isinstance(result.exception, AssertionError), result.output
+    assert ezsp.disconnect.await_count == 1
