@@ -109,10 +109,12 @@ def devices(ctx, database):
     }
 
     async def load_devices():
-        app = await bellows.zigbee.application.ControllerApplication.new(
-            config, start_radio=False
-        )
+        # What `ControllerApplication.new(config, start_radio=False)` does, but with the
+        # database loaded inside the shutdown scope: `new()` leaves the database open when
+        # loading it fails, and its worker thread then keeps the process from exiting
+        app = bellows.zigbee.application.ControllerApplication(config)
         try:
+            await app._load_db()
             return list(app.devices.items())
         finally:
             with contextlib.suppress(Exception):

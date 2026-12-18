@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import signal
+import sqlite3
 import threading
 from unittest.mock import AsyncMock, MagicMock
 
@@ -136,3 +138,97 @@ def test_mfglib_cleanup_on_interrupt(
     assert getattr(ezsp, stop).await_count == 1
     assert ezsp.mfglibEnd.await_count == 1
     assert ezsp.disconnect.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "start", "stop", "failing"),
+    [
+        ("tone", "mfglibStartTone", "mfglibStopTone", "mfglibStopTone"),
+        ("tone", "mfglibStartTone", "mfglibStopTone", "mfglibEnd"),
+        ("stream", "mfglibStartStream", "mfglibStopStream", "mfglibStopStream"),
+        ("stream", "mfglibStartStream", "mfglibStopStream", "mfglibEnd"),
+    ],
+)
+def test_mfglib_cleanup_disconnects_when_a_step_fails(
+    no_current_event_loop, monkeypatch, command, start, stop, failing
+):
+    ezsp = MagicMock()
+    for name in ("mfglibStart", "mfglibSetChannel", "mfglibSetPower"):
+        setattr(ezsp, name, AsyncMock(return_value=[0]))
+
+    # Starting fails, then a cleanup step times out: the later steps still run
+    setattr(ezsp, start, AsyncMock(return_value=[1]))
+    setattr(ezsp, stop, AsyncMock(return_value=[0]))
+    ezsp.mfglibEnd = AsyncMock(return_value=[0])
+    getattr(ezsp, failing).side_effect = asyncio.TimeoutError
+    ezsp.disconnect = AsyncMock()
+    monkeypatch.setattr(util, "setup", AsyncMock(return_value=ezsp))
+
+    result = CliRunner().invoke(
+        main, ["-d", "/dev/null", command, "-c", "15", "-p", "0"]
+    )
+
+    assert isinstance(result.exception, asyncio.TimeoutError)
+    assert getattr(ezsp, stop).await_count == 1
+    assert ezsp.mfglibEnd.await_count == 1
+    assert ezsp.disconnect.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code"),
+    [
+        (["5"], 0),
+        (["--all"], 0),
+        (["CONFIG_PACKET_BUFFER_COUNT=1"], 0),
+        (["NOT_A_CONFIG=1"], 2),
+    ],
+)
+def test_config_disconnects(no_current_event_loop, monkeypatch, args, exit_code):
+    ezsp = MagicMock()
+    ezsp.getConfigurationValue = AsyncMock(return_value=[t.EzspStatus.SUCCESS, 1])
+    ezsp.setConfigurationValue = AsyncMock(return_value=[t.EzspStatus.SUCCESS])
+    ezsp.disconnect = AsyncMock()
+    monkeypatch.setattr(util, "setup", AsyncMock(return_value=ezsp))
+
+    result = CliRunner().invoke(main, ["-d", "/dev/null", "config", *args])
+
+    assert result.exit_code == exit_code, result.output
+    assert ezsp.disconnect.await_count == 1
+
+
+def test_devices_closes_database_when_loading_fails(no_current_event_loop, tmp_path):
+    database = tmp_path / "zigbee.db"
+
+    async def populate():
+        app = await bellows.zigbee.application.ControllerApplication.new(
+            {"database_path": str(database), "device": {"path": "/dev/null"}},
+            start_radio=False,
+        )
+        await app.shutdown()
+
+    asyncio.run(populate())
+
+    # A device row with an invalid status makes loading the database fail
+    with contextlib.closing(sqlite3.connect(database)) as conn:
+        (table,) = conn.execute(
+            "SELECT name FROM sqlite_master"
+            " WHERE type = 'table' AND name LIKE 'zigbee_devices%'"
+        ).fetchone()
+        conn.execute(
+            f"INSERT INTO {table} VALUES (?, ?, ?, ?)",
+            ("00:11:22:33:44:55:66:77", 0x1234, 99, 0),
+        )
+        conn.commit()
+
+    threads_before = set(threading.enumerate())
+    result = CliRunner().invoke(
+        main, ["-d", "/dev/null", "devices", "-D", str(database)]
+    )
+
+    assert isinstance(result.exception, ValueError)
+
+    # The database's worker thread is not a daemon: left running, it would keep the
+    # process from exiting
+    for thread in set(threading.enumerate()) - threads_before:
+        thread.join(timeout=5)
+        assert thread.daemon or not thread.is_alive(), thread

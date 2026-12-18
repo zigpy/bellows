@@ -51,7 +51,13 @@ async def _tone(ctx, channel, power):
             await asyncio.sleep(3600)
     finally:
         # Under `asyncio.run`, Ctrl-C cancels this task, so the cleanup runs here, in
-        # the loop, before `asyncio.run` re-raises `KeyboardInterrupt`
-        await s.mfglibStopTone()
-        await s.mfglibEnd()
-        await s.disconnect()
+        # the loop, before `asyncio.run` re-raises `KeyboardInterrupt`. Each step runs
+        # even if an earlier one fails: until `disconnect()`, the serial worker thread
+        # keeps the process from exiting
+        try:
+            try:
+                await s.mfglibStopTone()
+            finally:
+                await s.mfglibEnd()
+        finally:
+            await s.disconnect()
