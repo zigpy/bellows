@@ -36,7 +36,7 @@ def test_ezsp_frame_rx(ezsp_f):
 V18_AND_LATER = [v for v in bellows.ezsp.EZSP._BY_VERSION if v >= 18]
 
 
-@pytest.mark.parametrize("version", V18_AND_LATER)
+@pytest.mark.parametrize("version", [v for v in V18_AND_LATER if v < 20])
 def test_mac_filter_match_message_handler(version: int) -> None:
     _, _, rx_schema = bellows.ezsp.EZSP._BY_VERSION[version].COMMANDS[
         "macFilterMatchMessageHandler"

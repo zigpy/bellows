@@ -263,7 +263,10 @@ KEY_METADATA = t.SecurityManagerAPSKeyMetadata(
 STATUS_OK_BYTES = bytes.fromhex("00000000")
 
 
-def zll_network_found_handler_data() -> tuple[bytes, dict]:
+def zll_network_found_handler_data(
+    packet_info_bytes: bytes = PACKET_INFO_BYTES,
+    packet_info: t.SlRxPacketInfo | t.SlRxPacketInfoV20 = PACKET_INFO,
+) -> tuple[bytes, dict]:
     data = (
         # `sl_zigbee_zll_network_t`
         bytes.fromhex("0b" "3412" "0807060504030201" "01" "02" "00")
@@ -273,7 +276,7 @@ def zll_network_found_handler_data() -> tuple[bytes, dict]:
         + bytes.fromhex("00")
         # `sl_zigbee_zll_device_info_record_t`
         + bytes.fromhex("0807060504030201" "01" "5ec0" "0001" "02" "00")
-        + PACKET_INFO_BYTES
+        + packet_info_bytes
     )
 
     expected = {
@@ -308,10 +311,54 @@ def zll_network_found_handler_data() -> tuple[bytes, dict]:
             version=2,
             groupIdCount=0,
         ),
-        "packetInfo": PACKET_INFO,
+        "packetInfo": packet_info,
     }
 
     return data, expected
+
+
+def packet_info_layouts(
+    packet_info_bytes: bytes = PACKET_INFO_BYTES,
+    packet_info: t.SlRxPacketInfo | t.SlRxPacketInfoV20 = PACKET_INFO,
+) -> list[tuple[str, bytes, dict]]:
+    """Callbacks carrying `sl_zigbee_rx_packet_info_t`, which EZSPv20 extended."""
+    return [
+        (
+            "macPassthroughMessageHandler",
+            b"\x01" + packet_info_bytes + b"\x03abc",
+            {
+                "messageType": t.EmberMacPassthroughType.MAC_PASSTHROUGH_SE_INTERPAN,
+                "packetInfo": packet_info,
+                "messageContents": b"abc",
+            },
+        ),
+        (
+            "incomingBootloadMessageHandler",
+            EUI64_BYTES + packet_info_bytes + b"\x03abc",
+            {"longId": EUI64, "packetInfo": packet_info, "messageContents": b"abc"},
+        ),
+        (
+            "zllNetworkFoundHandler",
+            *zll_network_found_handler_data(packet_info_bytes, packet_info),
+        ),
+        (
+            "zllAddressAssignmentHandler",
+            bytes.fromhex("0100" "0200" "fff7" "0100" "ff00" "0001" "fffe")
+            + packet_info_bytes,
+            {
+                "addressInfo": t.EmberZllAddressAssignment(
+                    nodeId=0x0001,
+                    freeNodeIdMin=0x0002,
+                    freeNodeIdMax=0xF7FF,
+                    groupIdMin=0x0001,
+                    groupIdMax=0x00FF,
+                    freeGroupIdMin=0x0100,
+                    freeGroupIdMax=0xFEFF,
+                ),
+                "packetInfo": packet_info,
+            },
+        ),
+    ]
 
 
 RESPONSE_LAYOUTS = [
@@ -372,41 +419,6 @@ RESPONSE_LAYOUTS = [
     ),
     ("writeAttribute", b"\x00", {"status": t.EmberStatus.SUCCESS}),
     (
-        "macPassthroughMessageHandler",
-        b"\x01" + PACKET_INFO_BYTES + b"\x03abc",
-        {
-            "messageType": t.EmberMacPassthroughType.MAC_PASSTHROUGH_SE_INTERPAN,
-            "packetInfo": PACKET_INFO,
-            "messageContents": b"abc",
-        },
-    ),
-    (
-        "incomingBootloadMessageHandler",
-        EUI64_BYTES + PACKET_INFO_BYTES + b"\x03abc",
-        {"longId": EUI64, "packetInfo": PACKET_INFO, "messageContents": b"abc"},
-    ),
-    (
-        "zllNetworkFoundHandler",
-        *zll_network_found_handler_data(),
-    ),
-    (
-        "zllAddressAssignmentHandler",
-        bytes.fromhex("0100" "0200" "fff7" "0100" "ff00" "0001" "fffe")
-        + PACKET_INFO_BYTES,
-        {
-            "addressInfo": t.EmberZllAddressAssignment(
-                nodeId=0x0001,
-                freeNodeIdMin=0x0002,
-                freeNodeIdMax=0xF7FF,
-                groupIdMin=0x0001,
-                groupIdMax=0x00FF,
-                freeGroupIdMin=0x0100,
-                freeGroupIdMax=0xFEFF,
-            ),
-            "packetInfo": PACKET_INFO,
-        },
-    ),
-    (
         "rawTransmitCompleteHandler",
         b"\x03abc" + bytes.fromhex("01000000"),
         {"messageContents": b"abc", "status": t.sl_Status.FAIL},
@@ -424,6 +436,26 @@ def test_v14_response_layouts(
     version: int, name: str, data: bytes, expected: dict
 ) -> None:
     """Responses and callbacks whose layout changed in v14 parse SDK-layout bytes."""
+    _, _, rx_schema = bellows.ezsp.EZSP._BY_VERSION[version].COMMANDS[name]
+    result, rest = t.deserialize_dict(data, rx_schema)
+
+    assert rest == b""
+    assert result == expected
+
+
+PACKET_INFO_LAYOUTS = packet_info_layouts()
+
+
+@pytest.mark.parametrize("version", [v for v in V14_AND_LATER if v < 20])
+@pytest.mark.parametrize(
+    ("name", "data", "expected"),
+    PACKET_INFO_LAYOUTS,
+    ids=[name for name, _, _ in PACKET_INFO_LAYOUTS],
+)
+def test_v14_packet_info_layouts(
+    version: int, name: str, data: bytes, expected: dict
+) -> None:
+    """Callbacks carrying the v14 to v19 packet info parse SDK-layout bytes."""
     _, _, rx_schema = bellows.ezsp.EZSP._BY_VERSION[version].COMMANDS[name]
     result, rest = t.deserialize_dict(data, rx_schema)
 

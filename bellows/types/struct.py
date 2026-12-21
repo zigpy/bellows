@@ -793,6 +793,28 @@ class SlRxPacketInfo(EzspStruct):
     last_hop_timestamp: basic.uint32_t
 
 
+class SlRxPacketInfoV20(EzspStruct):
+    """Received packet information, with the receive channel added in EZSPv20."""
+
+    # Short ID of the sender of the message
+    sender_short_id: named.NWK
+    # EUI64 of the sender of the message, all zeros when the sender didn't include it
+    sender_long_id: named.EUI64
+    # The index of the matching binding table entry or 0xFF if there is none
+    binding_index: basic.uint8_t
+    # The index of the matching address table entry or 0xFF if there is none
+    address_index: basic.uint8_t
+    # Link quality of the node that last relayed the current message
+    last_hop_lqi: basic.uint8_t
+    # Received signal strength indicator (RSSI) of the node that last
+    # relayed the message
+    last_hop_rssi: basic.int8s
+    # Timestamp of the moment when Start Frame Delimiter (SFD) was received
+    last_hop_timestamp: basic.uint32_t
+    # Radio channel the packet was received on
+    channel: basic.uint8_t
+
+
 class SlZigbeeDhcPaCurveSegment(EzspStruct):
     """One PA curve segment (piecewise linear)."""
 

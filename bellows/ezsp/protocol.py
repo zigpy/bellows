@@ -185,10 +185,13 @@ class ProtocolHandler(abc.ABC):
             frame_name == "incomingMessageHandler"
             and result[1].options & t.EmberApsOption.APS_OPTION_FRAGMENT
         ):
-            # Extract received APS frame and sender. EZSPv14 reordered the fields.
+            # Extract received APS frame and sender. EZSPv14 reordered the fields and
+            # EZSPv20 added the receive channel before the payload.
             aps_frame = result[1]
 
-            if self.VERSION >= 14:
+            if self.VERSION >= 20:
+                sender, payload_index = result[2], 10
+            elif self.VERSION >= 14:
                 sender, payload_index = result[2], 9
             else:
                 sender, payload_index = result[4], 7
