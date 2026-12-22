@@ -77,8 +77,17 @@ class EZSPGroupEndpoint(EZSPEndpoint):
             return
 
         app = self.device.application
-        status = await app.multicast.unsubscribe(grp_id)
-        if status != t.sl_Status.OK:
-            raise ValueError(f"Couldnt't unsubscribe from 0x{grp_id:04x} group")
+
+        # All endpoints share a single multicast table entry, the last one removes it
+        if not any(
+            grp_id in ep.member_of
+            for ep in self.device.non_zdo_endpoints
+            if ep is not self
+        ):
+            status = await app.multicast.unsubscribe(grp_id)
+
+            # `NOT_FOUND`: the group has no table entry, e.g. the table was full on startup
+            if status not in (t.sl_Status.OK, t.sl_Status.NOT_FOUND):
+                raise ValueError(f"Couldnt't unsubscribe from 0x{grp_id:04x} group")
 
         app.groups[grp_id].remove_member(self)
