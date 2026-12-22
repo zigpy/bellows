@@ -1982,9 +1982,11 @@ async def test_ezsp_add_to_group_ep(coordinator):
     assert mc.subscribe.call_args[0][0] == grp_id
     assert grp_id in coordinator.endpoints[1].member_of
 
+    # Adding it again retries the subscription, in case the group has no table entry
     mc.reset_mock()
     await coordinator.endpoints[1].add_to_group(grp_id)
-    assert mc.subscribe.call_count == 0
+    assert mc.subscribe.call_count == 1
+    assert grp_id in coordinator.endpoints[1].member_of
 
 
 async def test_ezsp_add_to_group_fail(coordinator):
@@ -2358,6 +2360,44 @@ async def test_coordinator_leaves_group_without_multicast_entry(app, ieee):
         await app._device.remove_from_group(0x5678)
         assert not app.groups[0x5678]
         assert app._ezsp._protocol.setMulticastTableEntry.call_count == 1
+
+
+async def test_coordinator_rejoins_group_without_multicast_entry(app, ieee):
+    """Adding the coordinator to a group again retries a failed subscription."""
+    with mock_for_startup(app, ieee):
+        await app.connect()
+
+        db_device = app.add_device(ieee, 0x0000)
+        db_eps = [db_device.add_endpoint(ep_id) for ep_id in (1, 2, 242)]
+
+        # The multicast table of the mock has a single entry
+        for group_id in (0x1234, 0x5678):
+            group = app.groups.add_group(group_id, "Group Name", suppress_event=True)
+            for db_ep in db_eps:
+                group.add_member(db_ep, suppress_event=True)
+
+        await app.start_network()
+
+        set_entry = app._ezsp._protocol.setMulticastTableEntry
+        assert set_entry.call_count == 1
+
+        # The table is still full
+        with pytest.raises(ValueError):
+            await app._device.add_to_group(0x5678)
+
+        await app._device.remove_from_group(0x1234)
+        set_entry.reset_mock()
+
+        # Only one entry is written for all endpoints
+        await app._device.add_to_group(0x5678)
+        assert set_entry.mock_calls == [
+            call(
+                0,
+                t.EmberMulticastTableEntry(
+                    multicastId=0x5678, endpoint=1, networkIndex=0
+                ),
+            )
+        ]
 
 
 async def test_startup_coordinator_xncp_wildcard_groups(app, ieee):

@@ -61,10 +61,10 @@ class EZSPEndpoint(zigpy.endpoint.Endpoint):
 
 class EZSPGroupEndpoint(EZSPEndpoint):
     async def add_to_group(self, grp_id: int, name: str = None) -> None:
-        if grp_id in self.member_of:
-            return
-
         app = self.device.application
+
+        # A member can lack a table entry, e.g. if the table was full on startup. This
+        # does nothing if the group is already subscribed.
         status = await app.multicast.subscribe(grp_id)
         if status != t.sl_Status.OK:
             raise ValueError(f"Couldn't subscribe to 0x{grp_id:04x} group")
