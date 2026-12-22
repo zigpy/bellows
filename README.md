@@ -6,7 +6,7 @@
 
 `bellows` is the [zigpy](https://github.com/zigpy/zigpy) radio library for Silicon Labs Zigbee adapters: EFR32 and the older EM35x ("Ember") chips running EmberZNet firmware. It talks to the adapter using EZSP (EmberZNet Serial Protocol).
 
-Its main user is the [Zigbee Home Automation (ZHA)](https://www.home-assistant.io/integrations/zha/) integration in Home Assistant, which installs bellows automatically. Other Python projects can use it through zigpy's API:
+Its main user is the [Zigbee Home Automation (ZHA)](https://www.home-assistant.io/integrations/zha/) integration in Home Assistant, which installs bellows automatically. Other Python projects can install it from PyPI and use it through zigpy's API.
 
 ```console
 $ pip install bellows
@@ -16,7 +16,7 @@ $ pip install bellows
 
 The Home Assistant documentation lists [recommended and supported adapters](https://www.home-assistant.io/connectivity/zigbee/#zigbee-adapters), including older EZSP ones that are no longer recommended.
 
-The adapter needs EmberZNet NCP (network co-processor) firmware that speaks EZSP over a serial port. bellows supports EZSP version 4 and newer; each supported version has its own module in [`bellows/ezsp`](https://github.com/zigpy/bellows/tree/dev/bellows/ezsp). If the firmware uses a version bellows doesn't know, it logs a warning and falls back to the latest one it supports.
+The adapter needs EmberZNet NCP (network co-processor) firmware that speaks EZSP over a serial port. Each EZSP version bellows supports, starting with version 4, has its own module in [`bellows/ezsp`](https://github.com/zigpy/bellows/tree/dev/bellows/ezsp). With any other version, bellows logs a warning and tries the latest one it supports, which may not work.
 
 - [silabs-firmware-builder](https://github.com/NabuCasa/silabs-firmware-builder) builds the firmware for Home Assistant's own adapters and can be used to build firmware for others.
 - [universal-silabs-flasher](https://github.com/NabuCasa/universal-silabs-flasher) flashes firmware to an adapter.
@@ -38,7 +38,7 @@ For network tasks, use [zigpy-cli](https://github.com/zigpy/zigpy-cli) instead o
 
 The `bellows` command talks to an EZSP radio directly. It keeps EZSP-specific commands, such as reading and writing NCP configuration values (`bellows config`) and the mfglib test transmissions (`bellows tone`, `bellows stream`), and the device, ZDO and ZCL commands shown below. Its `backup`, `restore`, `scan` and `dump` commands only point to zigpy-cli now.
 
-It defaults to 57600 baud and software flow control. For firmware that needs something else, use `--baudrate` and `--flow-control`, or set `EZSP_BAUDRATE` and `EZSP_FLOW_CONTROL`.
+The `bellows` command defaults to 57600 baud and software flow control. For other firmware, use `--baudrate` and `--flow-control`, or set `EZSP_BAUDRATE` and `EZSP_FLOW_CONTROL`. Only `form`, `permit`, `permit-with-key`, `zdo` and `zcl` follow the flow control setting; the other commands that connect to the radio always use software flow control.
 
 An example use of the `bellows` command:
 
