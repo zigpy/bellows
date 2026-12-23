@@ -8,6 +8,7 @@ from bellows.ezsp import EZSP
 import bellows.ezsp.v4
 import bellows.ezsp.v9
 from bellows.ezsp.v9.commands import GetTokenDataRsp
+from bellows.ezsp.v14 import EZSPv14
 import bellows.types as t
 from bellows.types import NV3KeyId
 from bellows.uart import Gateway
@@ -209,6 +210,25 @@ async def test_incoming_fragmented_message_incomplete(prot_hndl, caplog):
         prot_hndl._handle_callback.assert_not_called()
         assert "Fragment reassembly not complete. waiting for more data." in caplog.text
         mock_ack.assert_called_once_with(sender, aps_frame, 2, 0)
+
+
+async def test_incoming_fragmented_message_v14():
+    """Reassemble the message and acknowledge the network sender on EZSP v14."""
+    callback = MagicMock()
+    handler = EZSPv14(callback, MagicMock())
+    header = bytes.fromhex("90 80 01 45 00 00 04 01 01 ff 02 02 40 81")
+    metadata = bytes.fromhex(
+        "02 ee 6f 1d 00 00 00 00 00 00 00 00 ff ff 63 d3 00 00 00 00"
+    )
+    with patch.object(handler, "_send_fragment_ack", new_callable=AsyncMock) as ack:
+        handler(header + b"\x00" + metadata + b"\x09complete ")
+        callback.assert_not_called()
+        handler(header + b"\x01" + metadata + b"\x07message")
+        await asyncio.gather(*handler._fragment_ack_tasks)
+
+    assert [args.args[0] for args in ack.await_args_list] == [0x1D6F, 0x1D6F]
+    callback.assert_called_once()
+    assert callback.call_args.args[1][-1] == b"complete message"
 
 
 async def test_incoming_fragmented_message_complete(prot_hndl, caplog):

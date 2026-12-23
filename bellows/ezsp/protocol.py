@@ -187,7 +187,7 @@ class ProtocolHandler(abc.ABC):
         ):
             # Extract received APS frame and sender
             aps_frame = result[1]
-            sender = result[4]
+            sender = result[2] if self.VERSION >= 14 else result[4]
 
             # The fragment count and index are encoded in the groupId field
             fragment_count = (aps_frame.groupId >> 8) & 0xFF
@@ -205,7 +205,7 @@ class ProtocolHandler(abc.ABC):
                 cluster_id=aps_frame.clusterId,
                 fragment_count=fragment_count,
                 fragment_index=fragment_index,
-                payload=result[7],
+                payload=result[-1],
             )
 
             ack_task = asyncio.create_task(
@@ -221,7 +221,7 @@ class ProtocolHandler(abc.ABC):
                 return
 
             # Replace partial data with fully reassembled data
-            result[7] = reassembled
+            result[-1] = reassembled
 
             LOGGER.debug(
                 "Reassembled fragmented message. Proceeding with normal handling."
