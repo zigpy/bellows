@@ -221,7 +221,7 @@ async def unbind(ctx, endpoint, cluster):
         return
 
     try:
-        v = await dev.zdo.unbind(endpoint, cluster)
+        v = await dev.zdo.unbind(clust)
         click.echo(v)
     except zigpy.exceptions.ZigbeeException as e:
         click.echo(e)
