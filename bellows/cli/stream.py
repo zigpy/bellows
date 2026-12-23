@@ -39,7 +39,9 @@ def stream(ctx, channel, power):
 
 
 async def _stream(ctx, channel, power):
-    s = await util.setup(ctx.obj["device"], ctx.obj["baudrate"])
+    s = await util.setup(
+        ctx.obj["device"], ctx.obj["baudrate"], ctx.obj["flow_control"]
+    )
     ctx.obj["ezsp"] = s
 
     v = await s.mfglibStart(False)

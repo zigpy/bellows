@@ -21,7 +21,11 @@ async def config(ctx, config, all_):
         raise click.BadOptionUsage("One of config or --all must be specified")
 
     s = await util.setup(
-        ctx.obj["device"], ctx.obj["baudrate"], util.print_cb, configure=False
+        ctx.obj["device"],
+        ctx.obj["baudrate"],
+        ctx.obj["flow_control"],
+        util.print_cb,
+        configure=False,
     )
 
     if all_:
@@ -66,7 +70,9 @@ async def config(ctx, config, all_):
 @util.background
 async def info(ctx):
     """Get NCP information"""
-    s = await util.setup(ctx.obj["device"], ctx.obj["baudrate"])
+    s = await util.setup(
+        ctx.obj["device"], ctx.obj["baudrate"], ctx.obj["flow_control"]
+    )
     await util.network_init(s)
 
     commands = [
@@ -95,7 +101,12 @@ async def info(ctx):
 async def bootloader(ctx):
     """Start bootloader"""
 
-    ezsp = await util.setup(ctx.obj["device"], ctx.obj["baudrate"], configure=False)
+    ezsp = await util.setup(
+        ctx.obj["device"],
+        ctx.obj["baudrate"],
+        ctx.obj["flow_control"],
+        configure=False,
+    )
 
     brd_manuf, brd_name, version = await ezsp.get_board_info()
     click.echo(f"Manufacturer: {brd_manuf}")
