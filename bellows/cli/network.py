@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import functools
 import logging
 
@@ -129,8 +130,10 @@ async def leave(ctx):
 
                 await s.leaveNetwork()
     finally:
-        # Until `disconnect()`, the serial worker thread keeps the process from exiting
-        await s.disconnect()
+        # Until `disconnect()`, the serial worker thread keeps the process from exiting.
+        # It fails when the connection is already lost, don't hide the first error then.
+        with contextlib.suppress(Exception):
+            await s.disconnect()
 
 
 @main.command()
