@@ -116,19 +116,21 @@ async def leave(ctx):
     """Leave the ZigBee network"""
     s = await util.setup(ctx.obj["device"], ctx.obj["baudrate"])
 
-    with s.wait_for_stack_status(t.sl_Status.NETWORK_UP) as network_up:
-        v = await util.network_init(s)
+    try:
+        with s.wait_for_stack_status(t.sl_Status.NETWORK_UP) as network_up:
+            v = await util.network_init(s)
 
-        if v == t.sl_Status.NOT_JOINED:
-            click.echo("Not joined, not leaving")
-        else:
-            # The network must be running before we can leave it
-            async with asyncio.timeout(NETWORK_UP_TIMEOUT_S):
-                await network_up
+            if v == t.sl_Status.NOT_JOINED:
+                click.echo("Not joined, not leaving")
+            else:
+                # The network must be running before we can leave it
+                async with asyncio.timeout(NETWORK_UP_TIMEOUT_S):
+                    await network_up
 
-            await s.leaveNetwork()
-
-    await s.disconnect()
+                await s.leaveNetwork()
+    finally:
+        # Until `disconnect()`, the serial worker thread keeps the process from exiting
+        await s.disconnect()
 
 
 @main.command()

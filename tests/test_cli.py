@@ -87,3 +87,21 @@ def test_network_init_commands(cli_loop, version, status_type, ok, command, join
     else:
         assert "Not joined, not leaving" in result.output
         assert len(ezsp._protocol.leaveNetwork.mock_calls) == 0
+
+
+def test_leave_network_not_up(cli_loop):
+    """`leave` still disconnects when the network never comes up."""
+    ezsp = cli_loop.run_until_complete(make_connected_ezsp(version=14))
+    ezsp._protocol.networkInit = AsyncMock(return_value=[t.sl_Status.OK])
+    ezsp._protocol.leaveNetwork = AsyncMock()
+    ezsp.disconnect = AsyncMock()
+
+    with (
+        patch("bellows.cli.util.setup", AsyncMock(return_value=ezsp)),
+        patch("bellows.cli.network.NETWORK_UP_TIMEOUT_S", 0.01),
+    ):
+        result = CliRunner().invoke(main, ["-d", "/dev/null", "leave"])
+
+    assert isinstance(result.exception, TimeoutError)
+    assert len(ezsp._protocol.leaveNetwork.mock_calls) == 0
+    assert len(ezsp.disconnect.mock_calls) == 1
