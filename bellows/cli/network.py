@@ -6,6 +6,7 @@ import click
 from zigpy.config import SCHEMA_NETWORK
 
 import bellows.types as t
+from bellows.zigbee.application import NETWORK_UP_TIMEOUT_S
 import bellows.zigbee.util as zutil
 
 from . import opts, util
@@ -114,16 +115,18 @@ async def join(ctx, channels, pan_id, extended_pan_id):
 async def leave(ctx):
     """Leave the ZigBee network"""
     s = await util.setup(ctx.obj["device"], ctx.obj["baudrate"])
-    v = await util.network_init(s)
-    if v[0] == t.EmberStatus.NOT_JOINED:
-        click.echo("Not joined, not leaving")
-    else:
-        v = await s.leaveNetwork()
-        util.check(
-            v[0],
-            f"Failure leaving network: {v[0]}",
-            expected=t.EmberStatus.NETWORK_DOWN,
-        )
+
+    with s.wait_for_stack_status(t.sl_Status.NETWORK_UP) as network_up:
+        v = await util.network_init(s)
+
+        if v == t.sl_Status.NOT_JOINED:
+            click.echo("Not joined, not leaving")
+        else:
+            # The network must be running before we can leave it
+            async with asyncio.timeout(NETWORK_UP_TIMEOUT_S):
+                await network_up
+
+            await s.leaveNetwork()
 
     await s.disconnect()
 

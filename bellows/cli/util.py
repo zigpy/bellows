@@ -125,7 +125,7 @@ async def network_init(s):
     check(
         v,
         f"Failure initializing network: {v}",
-        t.sl_Status.OK,
+        [t.sl_Status.OK, t.sl_Status.NOT_JOINED],
     )
     return v
 
