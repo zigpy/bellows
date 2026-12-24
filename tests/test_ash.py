@@ -186,6 +186,13 @@ def test_stuffing():
         # AB is not a sequence of bytes that can be unescaped
         assert ash.AshProtocol._unstuff_bytes(b"\x7D\xAB")
 
+    # The escaped byte is a newline
+    with pytest.raises(ash.ParsingError):
+        ash.AshProtocol._unstuff_bytes(b"\x7D\x0A")
+
+    # An escape byte at the very end escapes nothing
+    assert ash.AshProtocol._unstuff_bytes(b"\x01\x7D") == b"\x01"
+
 
 def test_pseudo_random_data_sequence():
     assert ash.PSEUDO_RANDOM_DATA_SEQUENCE.startswith(b"\x42\x21\xA8\x54\x2A")
