@@ -61,10 +61,10 @@ class EZSPEndpoint(zigpy.endpoint.Endpoint):
 
 class EZSPGroupEndpoint(EZSPEndpoint):
     async def add_to_group(self, grp_id: int, name: str = None) -> None:
-        if grp_id in self.member_of:
-            return
-
         app = self.device.application
+
+        # A member can lack a table entry, e.g. if the table was full on startup. This
+        # does nothing if the group is already subscribed.
         status = await app.multicast.subscribe(grp_id)
         if status != t.sl_Status.OK:
             raise ValueError(f"Couldn't subscribe to 0x{grp_id:04x} group")
@@ -77,8 +77,17 @@ class EZSPGroupEndpoint(EZSPEndpoint):
             return
 
         app = self.device.application
-        status = await app.multicast.unsubscribe(grp_id)
-        if status != t.sl_Status.OK:
-            raise ValueError(f"Couldnt't unsubscribe from 0x{grp_id:04x} group")
+
+        # All endpoints share a single multicast table entry, the last one removes it
+        if not any(
+            grp_id in ep.member_of
+            for ep in self.device.non_zdo_endpoints
+            if ep is not self
+        ):
+            status = await app.multicast.unsubscribe(grp_id)
+
+            # `NOT_FOUND`: the group has no table entry, e.g. the table was full on startup
+            if status not in (t.sl_Status.OK, t.sl_Status.NOT_FOUND):
+                raise ValueError(f"Couldnt't unsubscribe from 0x{grp_id:04x} group")
 
         app.groups[grp_id].remove_member(self)
