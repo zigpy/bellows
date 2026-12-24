@@ -5,11 +5,24 @@ from unittest.mock import AsyncMock
 from bellows.ezsp.protocol import ProtocolHandler
 
 
-def mock_ezsp_commands(ezsp: ProtocolHandler) -> ProtocolHandler:
-    for command_name, (_command_id, tx_schema, _rx_schema) in ezsp.COMMANDS.items():
-        # TODO: make this end-to-end instead of relying on this serialization hack
-        async def fake_sender(*args, _command_name=command_name, _ezsp=ezsp, **kwargs):
-            # Trigger an exception early
-            _ezsp._ezsp_frame(_command_name, *args, **kwargs)
+def mock_ezsp_commands(ezsp: ProtocolHandler) -> None:
+    """Replace all commands of a protocol handler with mocks."""
 
-        setattr(ezsp, command_name, AsyncMock(wraps=fake_sender))
+    class MockedProtocolHandler(type(ezsp)):
+        # There are over 200 commands and creating a mock is slow, so each one is only
+        # created when it is first used
+        def __getattr__(self, name: str) -> AsyncMock:
+            if name not in self.COMMANDS:
+                raise AttributeError(f"{name} not found in COMMANDS")
+
+            # TODO: make this end-to-end instead of relying on this serialization hack
+            async def fake_sender(*args, **kwargs):
+                # Trigger an exception early
+                self._ezsp_frame(name, *args, **kwargs)
+
+            mock = AsyncMock(wraps=fake_sender)
+            setattr(self, name, mock)
+
+            return mock
+
+    ezsp.__class__ = MockedProtocolHandler
