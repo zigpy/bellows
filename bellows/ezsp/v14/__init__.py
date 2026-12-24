@@ -31,7 +31,15 @@ class EZSPv14(EZSPv13):
             configId=t.EzspConfigId.CONFIG_ADDRESS_TABLE_SIZE
         )
 
-        for idx in range(addr_table_size + 100):
+        # The Trust Center address cache follows the address table
+        (status, tc_cache_size) = await self.getConfigurationValue(
+            configId=t.EzspConfigId.CONFIG_TRUST_CENTER_ADDRESS_CACHE_SIZE
+        )
+
+        if status != t.sl_Status.OK:
+            tc_cache_size = 100
+
+        for idx in range(addr_table_size + tc_cache_size):
             (status, nwk, eui64) = await self.getAddressTableInfo(index=idx)
 
             if status != t.sl_Status.OK:
