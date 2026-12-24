@@ -2,6 +2,7 @@ import asyncio
 from asyncio import timeout as asyncio_timeout
 import logging
 import pickle
+import signal
 import socket
 import struct
 import threading
@@ -127,7 +128,7 @@ def workers():
     """Runs workers on the test loop instead of in a subprocess, so mocks reach them."""
     workers = SimpleNamespace(tasks=[], worker=in_process_worker)
 
-    def launch(loop, sock, *args):
+    async def launch(loop, sock, *args):
         task = asyncio.ensure_future(workers.worker(sock, *args))
         workers.tasks.append(task)
         return None, task
@@ -511,7 +512,9 @@ async def test_process_roundtrip(real_gw, ncp, app, caplog):
     frames = []
     app.frame_received.side_effect = frames.append
 
-    assert len(bellows_threads()) == 1
+    threads = bellows_threads()
+    assert len(threads) == 1
+    assert threads[0].daemon is True
 
     async with asyncio_timeout(1):
         assert await gw.reset() is True
@@ -908,6 +911,9 @@ async def test_isolated_gateway_unexpected_message():
     with pytest.raises(TypeError, match="Unexpected message"):
         await gw._read_messages(reader)
 
+    assert gw._closed is True
+    assert isinstance(gw._connected.exception(), ConnectionResetError)
+
 
 async def test_run_worker_and_worker_main():
     """_run_worker configures logging and cleans up; _worker_main invokes it."""
@@ -929,14 +935,16 @@ async def test_run_worker_and_worker_main():
         sock_a.close()
         sock_b.close()
 
-    # _worker_main raises priority and runs _run_worker via asyncio.run
+    # _worker_main ignores SIGINT, raises priority, and runs _run_worker via asyncio.run
     fake_sock = MagicMock()
     with (
+        patch.object(uart.signal, "signal") as mock_signal,
         patch.object(uart, "_raise_priority") as mock_nice,
         patch.object(uart, "_run_worker", new_callable=MagicMock) as mock_coro,
         patch.object(uart.asyncio, "run") as mock_asyncio_run,
     ):
         uart._worker_main(fake_sock, "/dev/serial", 115200, None, ())
+        mock_signal.assert_called_once_with(signal.SIGINT, signal.SIG_IGN)
         mock_nice.assert_called_once_with()
         mock_coro.assert_called_once_with(fake_sock, "/dev/serial", 115200, None, ())
         mock_asyncio_run.assert_called_once_with(mock_coro.return_value)
@@ -1004,3 +1012,228 @@ async def test_isolated_gateway_cancelled_request_race():
     req_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await req_task
+
+
+@pytest.mark.parametrize(
+    "read_exc",
+    [
+        ConnectionResetError("Connection reset by peer"),
+        asyncio.IncompleteReadError(b"\x01\x02", 4),
+    ],
+)
+async def test_isolated_worker_read_error_notifies_connection_lost(read_exc):
+    """OSError / IncompleteReadError in _read_messages fails requests and notifies connection_lost."""
+    loop = asyncio.get_running_loop()
+    app = MagicMock()
+    gw = uart.IsolatedGateway(app)
+    gw._connected.set_result(None)
+    gw._writer = MagicMock()
+
+    pending = loop.create_future()
+    gw._requests[1] = pending
+
+    reader = MagicMock()
+    reader.readexactly = AsyncMock(side_effect=read_exc)
+
+    await gw._read_messages(reader)
+
+    assert gw._closed is True
+    assert gw._requests == {}
+    assert isinstance(pending.exception(), ConnectionResetError)
+    assert len(app.connection_lost.mock_calls) == 1
+    assert isinstance(app.connection_lost.mock_calls[0].args[0], ConnectionResetError)
+
+
+def test_raise_priority_unsupported(monkeypatch):
+    """Missing os.nice (e.g. on Windows) is skipped cleanly."""
+    monkeypatch.delattr(uart.os, "nice", raising=False)
+    uart._raise_priority()
+
+
+async def test_isolated_runtime_log_level_sync(workers, gateways, serial, app, caplog):
+    """Runtime log level changes propagate to the worker and stale records are filtered."""
+    ash_logger = logging.getLogger("bellows.ash")
+    original_level = ash_logger.level
+    ash_logger.setLevel(logging.WARNING)
+
+    try:
+        with patch.object(uart, "LOG_LEVEL_SYNC_INTERVAL", 0.01):
+            gw = await uart.connect(app, **DEVICE)
+            try:
+                # Let one poll cycle run with unchanged levels, then change level
+                await asyncio.sleep(0.03)
+                applied = asyncio.get_running_loop().create_future()
+                real_apply = uart._apply_log_levels
+
+                def spy_apply(levels):
+                    real_apply(levels)
+                    if not applied.done():
+                        applied.set_result(dict(levels))
+
+                with patch.object(uart, "_apply_log_levels", side_effect=spy_apply):
+                    ash_logger.setLevel(logging.DEBUG)
+                    async with asyncio_timeout(1):
+                        levels = await applied
+
+                assert levels["bellows.ash"] == logging.DEBUG
+            finally:
+                await gw.disconnect()
+
+        # Stale DEBUG records arriving after raising the level are dropped
+        ash_logger.setLevel(logging.WARNING)
+        gw2 = uart.IsolatedGateway(MagicMock())
+        gw2._connected.set_result(None)
+        gw2._writer = MagicMock()
+
+        debug_record = logging.LogRecord(
+            name="bellows.ash",
+            level=logging.DEBUG,
+            pathname=__file__,
+            lineno=1,
+            msg="stale debug",
+            args=(),
+            exc_info=None,
+        )
+        warn_record = logging.LogRecord(
+            name="bellows.ash",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="real warning",
+            args=(),
+            exc_info=None,
+        )
+        reader = asyncio.StreamReader()
+        for record in (debug_record, warn_record):
+            payload = uart._dumps(uart.Log(record))
+            reader.feed_data(_frame(payload))
+        reader.feed_eof()
+
+        with caplog.at_level(logging.DEBUG, logger="bellows.ash"):
+            ash_logger.setLevel(logging.WARNING)
+            await gw2._read_messages(reader)
+
+        ash_messages = [r.message for r in caplog.records if r.name == "bellows.ash"]
+        assert "stale debug" not in ash_messages
+        assert "real warning" in ash_messages
+    finally:
+        ash_logger.setLevel(original_level)
+
+
+async def test_launch_worker_cancelled_during_start():
+    """Cancelling connect() during process.start() waits, terminates, and cleans up."""
+    started = threading.Event()
+    release = threading.Event()
+
+    fake_process = MagicMock()
+    fake_process.exitcode = 0
+
+    def blocking_start():
+        started.set()
+        release.wait(timeout=5)
+
+    fake_process.start.side_effect = blocking_start
+
+    fake_ctx = MagicMock()
+    fake_ctx.Process.return_value = fake_process
+
+    with patch.object(uart.multiprocessing, "get_context", return_value=fake_ctx):
+        task = asyncio.create_task(uart.connect(MagicMock(), **DEVICE))
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    fake_process.terminate.assert_called_once_with()
+    fake_process.join.assert_called_once_with()
+    fake_process.close.assert_called_once_with()
+    assert_no_threads()
+
+
+async def test_launch_worker_start_failure():
+    """An exception from process.start() closes the socket and propagates without terminate()."""
+    fake_process = MagicMock()
+    fake_process.start.side_effect = OSError("spawn failed")
+
+    fake_ctx = MagicMock()
+    fake_ctx.Process.return_value = fake_process
+
+    with (
+        patch.object(uart.multiprocessing, "get_context", return_value=fake_ctx),
+        pytest.raises(OSError, match="spawn failed"),
+    ):
+        await uart.connect(MagicMock(), **DEVICE)
+
+    fake_process.terminate.assert_not_called()
+
+
+async def test_connect_cancelled_during_open_connection(workers):
+    """Cancelling connect() during asyncio.open_connection still stops the worker cleanly."""
+    real_open = asyncio.open_connection
+    first_call = True
+
+    async def failing_open(*args, **kwargs):
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            raise asyncio.CancelledError
+        return await real_open(*args, **kwargs)
+
+    with (
+        patch.object(uart.asyncio, "open_connection", side_effect=failing_open),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await uart.connect(MagicMock(), **DEVICE)
+
+    assert workers.tasks[0].done()
+
+
+async def test_isolated_disconnect_cancelled_then_retried(workers, app):
+    """Cancelling disconnect() shields _worker_complete and _messages so a retry succeeds."""
+    loop = asyncio.get_running_loop()
+    allow_exit = loop.create_future()
+
+    async def worker(sock, *args):
+        reader, writer = await asyncio.open_connection(sock=sock)
+        writer.write(_frame(pickle.dumps(uart.Connected())))
+        await reader.read()
+        await allow_exit
+        writer.close()
+        await writer.wait_closed()
+
+    workers.worker = worker
+    gw = await uart.connect(app, **DEVICE)
+
+    first = asyncio.create_task(gw.disconnect())
+    await asyncio.sleep(0.05)
+    first.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    assert not gw._worker_complete.cancelled()
+    assert not gw._messages.cancelled()
+
+    allow_exit.set_result(None)
+    async with asyncio_timeout(1):
+        await gw.disconnect()
+
+    assert workers.tasks[0].done()
+
+
+async def test_isolated_gaierror_preserved(workers):
+    """socket.gaierror crosses the worker boundary as socket.gaierror (OSError), not RuntimeError."""
+    mockconnect = AsyncMock(
+        side_effect=socket.gaierror(-2, "Name or service not known")
+    )
+
+    with (
+        patch("zigpy.serial.create_serial_connection", mockconnect),
+        pytest.raises(socket.gaierror, match="Name or service not known"),
+    ):
+        await uart.connect(MagicMock(), **DEVICE)
+
+    assert workers.tasks[0].done()

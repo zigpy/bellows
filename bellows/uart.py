@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import timeout as asyncio_timeout
-from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import dataclasses
 from io import BytesIO
 import itertools
@@ -12,8 +12,10 @@ from logging.handlers import QueueHandler
 import multiprocessing
 import os
 import pickle
+import signal
 import socket
 import struct
+import threading
 import urllib.parse
 
 import zigpy.serial
@@ -37,7 +39,7 @@ ESPHOME_SCHEMES = frozenset({"esphome", "esphome-hass"})
 WORKER_NICE = -10
 
 # The worker process copies these loggers' effective levels from the application when it
-# starts, and forwards every record that passes them
+# starts (and when they change at runtime), and forwards every record that passes them
 WORKER_LOGGERS = (
     "",
     "asyncio",
@@ -46,6 +48,7 @@ WORKER_LOGGERS = (
     "zigpy.serial",
     "serialx",
 )
+LOG_LEVEL_SYNC_INTERVAL = 1.0
 
 
 def is_esphome_url(path: str) -> bool:
@@ -169,6 +172,11 @@ class Cancel:
     id: int
 
 
+@dataclasses.dataclass(frozen=True)
+class SetLogLevels:
+    levels: tuple[tuple[str, int], ...]
+
+
 # Worker -> application
 @dataclasses.dataclass(frozen=True)
 class Connected:
@@ -220,6 +228,7 @@ _ALLOWED_CLASSES = frozenset(
         Reset,
         WaitForStartupReset,
         Cancel,
+        SetLogLevels,
         Connected,
         ConnectFailed,
         Done,
@@ -248,6 +257,7 @@ _ALLOWED_CLASSES = frozenset(
         IsADirectoryError,
         NotADirectoryError,
         PermissionError,
+        socket.gaierror,
     }
 )
 _ALLOWED_GLOBALS = {(cls.__module__, cls.__qualname__): cls for cls in _ALLOWED_CLASSES}
@@ -380,6 +390,8 @@ class _Worker:
                     # The request may have finished just before the cancel arrived
                     if id in self._requests:
                         self._requests[id].cancel()
+                case SetLogLevels(levels=levels):
+                    _apply_log_levels(levels)
                 case _:
                     raise TypeError(f"Unexpected message: {message!r}")
 
@@ -411,6 +423,17 @@ class _Worker:
         _write(self._writer, ConnectionLost(_portable(exc)))
 
 
+def _get_log_levels() -> tuple[tuple[str, int], ...]:
+    return tuple(
+        (name, logging.getLogger(name).getEffectiveLevel()) for name in WORKER_LOGGERS
+    )
+
+
+def _apply_log_levels(log_levels: tuple[tuple[str, int], ...]) -> None:
+    for name, level in log_levels:
+        logging.getLogger(name).setLevel(level)
+
+
 async def _run_worker(
     sock: socket.socket,
     path: str,
@@ -421,8 +444,7 @@ async def _run_worker(
     loop = asyncio.get_running_loop()
     reader, writer = await asyncio.open_connection(sock=sock)
 
-    for name, level in log_levels:
-        logging.getLogger(name).setLevel(level)
+    _apply_log_levels(log_levels)
 
     handler = _ForwardingHandler(loop, writer)
     logging.getLogger().addHandler(handler)
@@ -436,6 +458,9 @@ async def _run_worker(
 
 
 def _raise_priority() -> None:
+    if not hasattr(os, "nice"):
+        return
+
     try:
         os.nice(WORKER_NICE)
     except PermissionError:
@@ -445,25 +470,55 @@ def _raise_priority() -> None:
 
 def _worker_main(sock: socket.socket, *args) -> None:
     """Entry point in the worker process."""
+    # Ignore SIGINT so Ctrl-C in CLI tools lets the application send shutdown commands
+    # before closing the socket and letting the worker exit cleanly
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     _raise_priority()
     asyncio.run(_run_worker(sock, *args))
 
 
-def _launch_worker(loop: asyncio.AbstractEventLoop, sock: socket.socket, *args):
+def _wait_for_process(
+    loop: asyncio.AbstractEventLoop, process: multiprocessing.Process
+) -> asyncio.Future[None]:
+    """Resolve a future when `process` exits, without holding up interpreter exit."""
+    future = loop.create_future()
+
+    def _join() -> None:
+        process.join()
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(future.set_result, None)
+
+    threading.Thread(target=_join, name=__name__, daemon=True).start()
+    return future
+
+
+async def _launch_worker(loop: asyncio.AbstractEventLoop, sock: socket.socket, *args):
     """Start the worker process. Returns it and a future that resolves when it exits."""
     # `fork` would copy the application's threads and locks. The socket is duplicated
     # into the child, nothing else is inherited.
     process = multiprocessing.get_context("spawn").Process(
         target=_worker_main, args=(sock, *args), name=__name__, daemon=True
     )
-    process.start()
+
+    start_future = loop.run_in_executor(None, process.start)
+    try:
+        await asyncio.shield(start_future)
+    except BaseException:
+        # Wait for `process.start()` to finish in the executor before cleaning up
+        try:
+            await start_future
+        except BaseException:
+            sock.close()
+            raise
+
+        sock.close()
+        process.terminate()
+        await _wait_for_process(loop, process)
+        process.close()
+        raise
+
     sock.close()
-
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=__name__)
-    future = loop.run_in_executor(executor, process.join)
-    executor.shutdown(wait=False)
-
-    return process, future
+    return process, _wait_for_process(loop, process)
 
 
 class IsolatedGateway:
@@ -484,6 +539,7 @@ class IsolatedGateway:
         self._worker_complete = None
         self._writer = None
         self._messages = None
+        self._log_sync = None
         self._connected = self._loop.create_future()
         self._requests: dict[int, asyncio.Future] = {}
         self._ids = itertools.count()
@@ -494,17 +550,21 @@ class IsolatedGateway:
         self, *, path: str, baudrate: int, flow_control: str | None
     ) -> None:
         ours, theirs = socket.socketpair()
-        log_levels = tuple(
-            (name, logging.getLogger(name).getEffectiveLevel())
-            for name in WORKER_LOGGERS
-        )
+        log_levels = _get_log_levels()
 
-        self._process, self._worker_complete = _launch_worker(
-            self._loop, theirs, path, baudrate, flow_control, log_levels
-        )
+        try:
+            self._process, self._worker_complete = await _launch_worker(
+                self._loop, theirs, path, baudrate, flow_control, log_levels
+            )
+            reader, self._writer = await asyncio.open_connection(sock=ours)
+        except BaseException:
+            ours.close()
+            if self._worker_complete is not None:
+                await self._finish()
+            raise
 
-        reader, self._writer = await asyncio.open_connection(sock=ours)
         self._messages = asyncio.ensure_future(self._read_messages(reader))
+        self._log_sync = asyncio.ensure_future(self._sync_log_levels(log_levels))
 
         try:
             await asyncio.shield(self._connected)
@@ -516,51 +576,72 @@ class IsolatedGateway:
             await self._finish()
             raise
 
+    async def _sync_log_levels(self, current: tuple[tuple[str, int], ...]) -> None:
+        try:
+            while True:
+                await asyncio.sleep(LOG_LEVEL_SYNC_INTERVAL)
+                levels = _get_log_levels()
+
+                if levels != current:
+                    current = levels
+                    _write(self._writer, SetLogLevels(levels))
+        except asyncio.CancelledError:
+            return
+
     async def _read_messages(self, reader: asyncio.StreamReader) -> None:
-        while (message := await _read(reader)) is not None:
-            match message:
-                case Connected():
-                    if not self._connected.done():
-                        self._connected.set_result(None)
-                case ConnectFailed(exc=exc):
-                    if not self._connected.done():
-                        self._connected.set_exception(exc)
-                case Done(id=id, result=result):
-                    future = self._requests.pop(id, None)
-                    if future is not None and not future.done():
-                        future.set_result(result)
-                case Failed(id=id, exc=exc):
-                    future = self._requests.pop(id, None)
-                    if future is not None and not future.done():
-                        future.set_exception(exc)
-                case FrameReceived(data=data):
-                    self._api.frame_received(data)
-                case FailedState(code=code):
-                    self._api.enter_failed_state(code)
-                case ConnectionLost(exc=exc):
-                    self._connection_lost(exc)
-                case Log(record=record):
-                    logging.getLogger(record.name).handle(record)
-                case _:
-                    raise TypeError(f"Unexpected message: {message!r}")
+        try:
+            try:
+                while (message := await _read(reader)) is not None:
+                    match message:
+                        case Connected():
+                            if not self._connected.done():
+                                self._connected.set_result(None)
+                        case ConnectFailed(exc=exc):
+                            if not self._connected.done():
+                                self._connected.set_exception(exc)
+                        case Done(id=id, result=result):
+                            future = self._requests.pop(id, None)
+                            if future is not None and not future.done():
+                                future.set_result(result)
+                        case Failed(id=id, exc=exc):
+                            future = self._requests.pop(id, None)
+                            if future is not None and not future.done():
+                                future.set_exception(exc)
+                        case FrameReceived(data=data):
+                            self._api.frame_received(data)
+                        case FailedState(code=code):
+                            self._api.enter_failed_state(code)
+                        case ConnectionLost(exc=exc):
+                            self._connection_lost(exc)
+                        case Log(record=record):
+                            logger = logging.getLogger(record.name)
+                            if logger.isEnabledFor(record.levelno):
+                                logger.handle(record)
+                        case _:
+                            raise TypeError(f"Unexpected message: {message!r}")
+            except (OSError, asyncio.IncompleteReadError):
+                # Worker died with unread data or mid-frame (e.g. SIGKILL -> ECONNRESET)
+                pass
+        finally:
+            # The worker has exited, which is expected only after we closed our end
+            crashed = not self._closed
+            self._close()
 
-        # The worker has exited, which is expected only after we closed our end
-        crashed = not self._closed
-        self._closed = True
+            if not self._connected.done():
+                self._connected.set_exception(
+                    ConnectionResetError("Worker exited before connecting")
+                )
+            elif crashed:
+                self._connection_lost(
+                    ConnectionResetError("Worker exited unexpectedly")
+                )
 
-        if not self._connected.done():
-            self._connected.set_exception(
-                ConnectionResetError("Worker exited before connecting")
-            )
-        elif crashed:
-            self._connection_lost(ConnectionResetError("Worker exited unexpectedly"))
+            # Requests the worker cancelled while shutting down, instead of answering
+            for future in self._requests.values():
+                if not future.done():
+                    future.set_exception(self._disconnected_error())
 
-        # Requests the worker cancelled while shutting down, instead of answering
-        for future in self._requests.values():
-            if not future.done():
-                future.set_exception(self._disconnected_error())
-
-        self._requests.clear()
+            self._requests.clear()
 
     def _connection_lost(self, exc: Exception | None) -> None:
         # The transport has already closed its file descriptor by the time it reports this
@@ -573,7 +654,12 @@ class IsolatedGateway:
             return
 
         self._closed = True
-        self._writer.write_eof()
+
+        if self._log_sync is not None:
+            self._log_sync.cancel()
+
+        if self._writer is not None:
+            self._writer.write_eof()
 
     def _disconnected_error(self) -> ConnectionResetError:
         # Chain the transport's own error, since every call made after the loss fails here
@@ -615,9 +701,17 @@ class IsolatedGateway:
         await self._finish()
 
     async def _finish(self) -> None:
-        await self._worker_complete
-        await self._messages
-        self._writer.close()
+        if self._log_sync is not None:
+            self._log_sync.cancel()
+            await asyncio.shield(self._log_sync)
+
+        await asyncio.shield(self._worker_complete)
+
+        if self._messages is not None:
+            await asyncio.shield(self._messages)
+
+        if self._writer is not None:
+            self._writer.close()
 
         if self._process is not None:
             if self._process.exitcode:
