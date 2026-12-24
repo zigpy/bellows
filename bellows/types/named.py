@@ -2215,6 +2215,14 @@ class EzspConfigId(basic.enum8):
     # This is green power sink table size. This value is readonly and cannot be set at
     # runtime.
     EZSP_CONFIG_GP_SINK_TABLE_SIZE = 0x42
+    # The configuration advertised by the end device to the parent when joining or
+    # rejoining, either END_DEVICE_CONFIG_NONE or
+    # END_DEVICE_CONFIG_PERSIST_DATA_ON_PARENT.
+    CONFIG_END_DEVICE_CONFIGURATION = 0x43
+    # The extra milliseconds added to the APS retry and fragmentation retry timeout for
+    # known sleepy destinations. The SDK headers list it with the value IDs, but the NCP
+    # handles it as a configuration value.
+    CONFIG_SLEEPY_TARGET_MAC_TIMEOUT_INCREASE = 0x50
 
 
 class EzspValueId(basic.enum8):
@@ -2386,6 +2394,11 @@ class EzspValueId(basic.enum8):
     VALUE_REJOIN_MODE = 0x47
     # Controls whether devices must use an install code when joining.
     VALUE_JOIN_USE_INSTALL_CODE_ENABLE = 0x48
+    # The stack revision.
+    VALUE_STACK_REVISION = 0x49
+    # Recent average RSSI (dBm) between this device and its parent, as a signed 8-bit
+    # value. Read only. Added in EZSPv20.
+    VALUE_AVG_PARENT_RSSI = 0x4A
 
 
 class EmberRf4ceTxOption(basic.uint8_t):

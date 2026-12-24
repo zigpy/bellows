@@ -684,7 +684,21 @@ class ControllerApplication(zigpy.application.ControllerApplication):
     def ezsp_callback_handler(self, frame_name, args):
         LOGGER.debug("Received %s frame with %s", frame_name, args)
         if frame_name == "incomingMessageHandler":
-            if self._ezsp.ezsp_version >= 14:
+            if self._ezsp.ezsp_version >= 20:
+                (
+                    message_type,
+                    aps_frame,
+                    nwk,
+                    _eui64,
+                    binding_index,
+                    address_index,
+                    lqi,
+                    rssi,
+                    _timestamp,
+                    _channel,
+                    message,
+                ) = args
+            elif self._ezsp.ezsp_version >= 14:
                 (
                     message_type,
                     aps_frame,
