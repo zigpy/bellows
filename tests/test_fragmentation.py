@@ -213,3 +213,22 @@ async def test_cleanup_partial(caplog):
 
     assert key not in frag_manager._partial
     assert key not in frag_manager._cleanup_timers
+
+
+async def test_every_fragment_restarts_timeout() -> None:
+    """Only the timer of the last fragment keeps running."""
+    fm = FragmentManager()
+    timers = []
+
+    def receive(index: int) -> tuple[bool, bytes | None, int, int]:
+        rsp = fm.handle_incoming_fragment(0x1234, 0x01, 0x0104, 0x0006, 3, index, b"x")
+        timers.extend(fm._cleanup_timers.values())
+        return rsp
+
+    receive(0)
+    receive(1)
+    assert [timer.cancelled() for timer in timers] == [True, False]
+
+    assert receive(2) == (True, b"xxx", 3, 2)
+    assert all(timer.cancelled() for timer in timers)
+    assert not fm._cleanup_timers
