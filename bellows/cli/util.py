@@ -87,12 +87,12 @@ def channel_mask(channels):
     return mask
 
 
-async def setup(dev, baudrate, cbh=None, configure=True):
+async def setup(dev, baudrate, flow_control, cbh=None, configure=True):
     app_config = {
         zigpy_conf.CONF_DEVICE: {
             zigpy_conf.CONF_DEVICE_PATH: dev,
             zigpy_conf.CONF_DEVICE_BAUDRATE: baudrate,
-            zigpy_conf.CONF_DEVICE_FLOW_CONTROL: zigpy_conf.CONF_DEVICE_FLOW_CONTROL_DEFAULT,
+            zigpy_conf.CONF_DEVICE_FLOW_CONTROL: flow_control,
         }
     }
 
