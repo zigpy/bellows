@@ -885,7 +885,7 @@ async def test_worker_unexpected_message():
     gateway = MagicMock()
     gateway.disconnect = AsyncMock()
 
-    payload = pickle.dumps(uart.FrameReceived(data=b'x'))
+    payload = pickle.dumps(uart.FrameReceived(data=b"x"))
     reader.feed_data(struct.pack("<I", len(payload)) + payload)
     reader.feed_eof()
 
