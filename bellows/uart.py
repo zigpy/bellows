@@ -637,7 +637,6 @@ async def _connect(api, *, path: str, baudrate: int, flow_control: str | None):
     if is_esphome_url(path):
         extra_kwargs["mode"] = ACKLESS_MODE
 
-
     transport, _ = await zigpy.serial.create_serial_connection(
         loop,
         lambda: protocol,
@@ -678,7 +677,9 @@ async def connect(
     if use_thread is not None:
         isolated = use_thread
 
-    if not isolated:
+    # `esphome-hass://` is an in-process Home Assistant transport hook and cannot cross
+    # a subprocess boundary; it already runs in ACKLESS_MODE via ESPHome auto-ACKing.
+    if not isolated or urllib.parse.urlparse(path).scheme == "esphome-hass":
         return await _connect(
             api, path=path, baudrate=baudrate, flow_control=flow_control
         )

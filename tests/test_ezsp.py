@@ -1376,3 +1376,21 @@ async def test_get_default_adapter_concurrency(
         result = await ezsp_f.get_default_adapter_concurrency()
 
     assert result == expected_concurrency
+
+
+async def test_connect_use_thread_backcompat():
+    """Passing deprecated use_thread forwards isolated to bellows.uart.connect."""
+    ezsp = make_ezsp()
+    with (
+        patch("bellows.uart.connect", new_callable=AsyncMock) as mock_connect,
+        patch.object(ezsp, "startup_reset", new_callable=AsyncMock),
+    ):
+        await ezsp.connect(use_thread=False)
+
+    mock_connect.assert_awaited_once_with(
+        ezsp,
+        path=DEVICE_CONFIG[zigpy.config.CONF_DEVICE_PATH],
+        baudrate=DEVICE_CONFIG[zigpy.config.CONF_DEVICE_BAUDRATE],
+        flow_control=DEVICE_CONFIG[zigpy.config.CONF_DEVICE_FLOW_CONTROL],
+        isolated=False,
+    )

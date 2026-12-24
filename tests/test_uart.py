@@ -2,6 +2,7 @@ import asyncio
 from asyncio import timeout as asyncio_timeout
 import logging
 import pickle
+import socket
 import struct
 import threading
 from types import SimpleNamespace
@@ -583,10 +584,10 @@ async def test_connect_suppress_acks(path, suppressed, monkeypatch):
     monkeypatch.setattr(zigpy.serial, "create_serial_connection", mockconnect)
 
     gw = await uart.connect(
-        conf.SCHEMA_DEVICE(
-            {conf.CONF_DEVICE_PATH: path, conf.CONF_DEVICE_BAUDRATE: 115200}
-        ),
         appmock,
+        path=path,
+        baudrate=115200,
+        flow_control=None,
         use_thread=False,
     )
 
@@ -619,10 +620,10 @@ async def test_connect_requests_ackless_mode(path, requests_mode, monkeypatch):
     monkeypatch.setattr(zigpy.serial, "create_serial_connection", mockconnect)
 
     gw = await uart.connect(
-        conf.SCHEMA_DEVICE(
-            {conf.CONF_DEVICE_PATH: path, conf.CONF_DEVICE_BAUDRATE: 115200}
-        ),
         MagicMock(),
+        path=path,
+        baudrate=115200,
+        flow_control=None,
         use_thread=False,
     )
 
@@ -776,3 +777,185 @@ def test_unexpected_reset_triggers_failed_state(gw):
     assert gw._api.enter_failed_state.mock_calls == [
         call(t.NcpResetCode.RESET_SOFTWARE)
     ]
+
+
+async def test_connect_esphome_hass_bypasses_isolation(monkeypatch):
+    """esphome-hass:// bypasses IsolatedGateway even when isolated=True."""
+    appmock = MagicMock()
+    transport = MagicMock()
+    kwargs_seen = {}
+    protocols = []
+
+    async def mockconnect(loop, protocol_factory, **kwargs):
+        kwargs_seen.update(kwargs)
+        protocol = protocol_factory()
+        protocols.append(protocol)
+        loop.call_soon(protocol.connection_made, transport)
+        return transport, protocol
+
+    monkeypatch.setattr(zigpy.serial, "create_serial_connection", mockconnect)
+    monkeypatch.setattr(
+        uart,
+        "IsolatedGateway",
+        MagicMock(side_effect=AssertionError("IsolatedGateway must not be used")),
+    )
+
+    gw = await uart.connect(
+        appmock,
+        path="esphome-hass://example.com:6053/?port_name=Zigbee",
+        baudrate=115200,
+        flow_control=None,
+        isolated=True,
+    )
+
+    assert isinstance(gw, uart.Gateway)
+    assert kwargs_seen.get("mode") == uart.ACKLESS_MODE
+    assert len(protocols) == 1
+    assert protocols[0].suppress_acks is True
+
+    gw.close()
+
+
+async def test_connect_esphome_tcp_uses_isolation():
+    """Standard esphome:// URLs continue to use IsolatedGateway when isolated=True."""
+    appmock = MagicMock()
+    path = "esphome://example.com:6053/?port_name=Zigbee"
+
+    with patch.object(
+        uart.IsolatedGateway, "connect", new_callable=AsyncMock
+    ) as mock_iso_connect:
+        gw = await uart.connect(
+            appmock,
+            path=path,
+            baudrate=115200,
+            flow_control=None,
+            isolated=True,
+        )
+
+    assert isinstance(gw, uart.IsolatedGateway)
+    mock_iso_connect.assert_awaited_once_with(
+        path=path, baudrate=115200, flow_control=None
+    )
+
+
+async def test_read_partial_header_raises():
+    """A truncated 4-byte message header raises IncompleteReadError."""
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"\x01\x02")
+    reader.feed_eof()
+
+    with pytest.raises(asyncio.IncompleteReadError):
+        await uart._read(reader)
+
+
+async def test_forwarding_handler():
+    """_ForwardingHandler formats records and writes Log messages on the loop."""
+    loop = asyncio.get_running_loop()
+    written = []
+    writer = MagicMock()
+    writer.write.side_effect = written.append
+
+    handler = uart._ForwardingHandler(loop, writer)
+    record = logging.LogRecord(
+        name="bellows.ash",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="hello %s",
+        args=("world",),
+        exc_info=None,
+    )
+
+    handler.emit(record)
+    await asyncio.sleep(0)
+
+    assert len(written) == 1
+    payload = written[0]
+    (length,) = struct.unpack("<I", payload[:4])
+    msg = pickle.loads(payload[4 : 4 + length])
+    assert isinstance(msg, uart.Log)
+    assert msg.record.msg == "hello world"
+    assert msg.record.args == ()
+
+
+async def test_worker_unexpected_message():
+    """_Worker.run raises TypeError on unknown messages."""
+    reader = asyncio.StreamReader()
+    writer = MagicMock()
+    gateway = MagicMock()
+    gateway.disconnect = AsyncMock()
+
+    payload = pickle.dumps(uart.FrameReceived(data=b'x'))
+    reader.feed_data(struct.pack("<I", len(payload)) + payload)
+    reader.feed_eof()
+
+    worker = uart._Worker(reader, writer)
+    with (
+        patch.object(uart, "_connect", AsyncMock(return_value=gateway)),
+        pytest.raises(TypeError, match="Unexpected message"),
+    ):
+        await worker.run("/dev/serial", 115200, None)
+
+
+async def test_isolated_gateway_unexpected_message():
+    """IsolatedGateway._read_messages raises TypeError on unknown messages."""
+    gw = uart.IsolatedGateway(MagicMock())
+    reader = asyncio.StreamReader()
+    payload = pickle.dumps(uart.SendData(id=1, data=b"x"))
+    reader.feed_data(struct.pack("<I", len(payload)) + payload)
+    reader.feed_eof()
+
+    with pytest.raises(TypeError, match="Unexpected message"):
+        await gw._read_messages(reader)
+
+
+async def test_run_worker_and_worker_main():
+    """_run_worker configures logging and cleans up; _worker_main invokes it."""
+    sock_a, sock_b = socket.socketpair()
+    sock_a.setblocking(False)
+    sock_b.setblocking(False)
+
+    try:
+        with patch.object(uart._Worker, "run", new_callable=AsyncMock) as mock_run:
+            await uart._run_worker(
+                sock_b,
+                "/dev/serial",
+                115200,
+                None,
+                (("bellows.uart", logging.DEBUG),),
+            )
+            mock_run.assert_awaited_once_with("/dev/serial", 115200, None)
+    finally:
+        sock_a.close()
+        sock_b.close()
+
+    # _worker_main raises priority and runs _run_worker via asyncio.run
+    fake_sock = MagicMock()
+    with (
+        patch.object(uart, "_raise_priority") as mock_nice,
+        patch.object(uart, "_run_worker", new_callable=MagicMock) as mock_coro,
+        patch.object(uart.asyncio, "run") as mock_asyncio_run,
+    ):
+        uart._worker_main(fake_sock, "/dev/serial", 115200, None, ())
+        mock_nice.assert_called_once_with()
+        mock_coro.assert_called_once_with(fake_sock, "/dev/serial", 115200, None, ())
+        mock_asyncio_run.assert_called_once_with(mock_coro.return_value)
+
+
+async def test_isolated_gateway_finish_logs_nonzero_exitcode(caplog):
+    """_finish logs an error when the worker process exits with a non-zero code."""
+    loop = asyncio.get_running_loop()
+    gw = uart.IsolatedGateway(MagicMock())
+    gw._worker_complete = loop.create_future()
+    gw._worker_complete.set_result(None)
+    gw._messages = loop.create_future()
+    gw._messages.set_result(None)
+    gw._writer = MagicMock()
+    gw._process = MagicMock()
+    gw._process.exitcode = 1
+
+    with caplog.at_level(logging.ERROR, logger="bellows.uart"):
+        await gw._finish()
+
+    assert "Worker process exited with 1" in caplog.text
+    assert gw._process is None
