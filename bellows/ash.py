@@ -9,6 +9,7 @@ import contextlib
 import dataclasses
 import enum
 import logging
+import re
 import sys
 import time
 import typing
@@ -34,6 +35,15 @@ class Reserved(enum.IntEnum):
 
 RESERVED_BYTES = frozenset(Reserved)
 RESERVED_WITHOUT_ESCAPE = frozenset([v for v in Reserved if v != Reserved.ESCAPE])
+
+# Regular expressions scan for bytes much faster than a Python loop does
+RESERVED_REGEX = re.compile(b"[" + re.escape(bytes(RESERVED_BYTES)) + b"]")
+RESERVED_WITHOUT_ESCAPE_REGEX = re.compile(
+    b"[" + re.escape(bytes(RESERVED_WITHOUT_ESCAPE)) + b"]"
+)
+ESCAPED_REGEX = re.compile(
+    re.escape(bytes([Reserved.ESCAPE])) + b"(.?)", flags=re.DOTALL
+)
 
 # Initial value of t_rx_ack, the maximum time the NCP waits to receive acknowledgement
 # of a DATA frame
@@ -179,9 +189,12 @@ class DataFrame(AshFrame):
                 f"Frame payload is too long: {len(data)} >"
                 f" {len(PSEUDO_RANDOM_DATA_SEQUENCE)} bytes"
             )
-        return bytes(
-            [a ^ b for a, b in zip(data, PSEUDO_RANDOM_DATA_SEQUENCE, strict=False)]
-        )
+
+        # XOR all of the bytes at once, as two integers
+        sequence = PSEUDO_RANDOM_DATA_SEQUENCE[: len(data)]
+        return (
+            int.from_bytes(data, "little") ^ int.from_bytes(sequence, "little")
+        ).to_bytes(len(data), "little")
 
     @classmethod
     def from_bytes(cls, data: bytes) -> DataFrame:
@@ -425,36 +438,28 @@ class AshProtocol(asyncio.Protocol):
     @staticmethod
     def _stuff_bytes(data: bytes) -> bytes:
         """Stuff bytes for transmission"""
-        out = bytearray()
 
-        for c in data:
-            if c in RESERVED_BYTES:
-                out.extend([Reserved.ESCAPE, c ^ 0b00100000])
-            else:
-                out.append(c)
+        def stuff(match: re.Match[bytes]) -> bytes:
+            return bytes([Reserved.ESCAPE, match[0][0] ^ 0b00100000])
 
-        return out
+        return RESERVED_REGEX.sub(stuff, data)
 
     @staticmethod
     def _unstuff_bytes(data: bytes) -> bytes:
         """Unstuff bytes after receipt"""
-        out = bytearray()
-        escaped = False
 
-        for c in data:
-            if escaped:
-                byte = c ^ 0b00100000
-                if byte not in RESERVED_BYTES:
-                    raise ParsingError(f"Invalid escaped byte: 0x{byte:02X}")
+        def unstuff(match: re.Match[bytes]) -> bytes:
+            # Nothing follows an escape byte at the very end
+            if not match[1]:
+                return b""
 
-                out.append(byte)
-                escaped = False
-            elif c == Reserved.ESCAPE:
-                escaped = True
-            else:
-                out.append(c)
+            byte = match[1][0] ^ 0b00100000
+            if byte not in RESERVED_BYTES:
+                raise ParsingError(f"Invalid escaped byte: 0x{byte:02X}")
 
-        return out
+            return bytes([byte])
+
+        return ESCAPED_REGEX.sub(unstuff, data)
 
     def data_received(self, data: bytes) -> None:
         _LOGGER.debug("Received data %s", data.hex())
@@ -475,15 +480,14 @@ class AshProtocol(asyncio.Protocol):
                 self._discarding_until_next_flag = False
                 _, _, self._buffer = self._buffer.partition(bytes([Reserved.FLAG]))
 
-            try:
-                # Find the index of the first reserved byte that isn't an escape byte
-                reserved_index, reserved_byte = next(
-                    (index, byte)
-                    for index, byte in enumerate(self._buffer)
-                    if byte in RESERVED_WITHOUT_ESCAPE
-                )
-            except StopIteration:
+            # Find the first reserved byte that isn't an escape byte
+            match = RESERVED_WITHOUT_ESCAPE_REGEX.search(self._buffer)
+
+            if match is None:
                 break
+
+            reserved_index = match.start()
+            reserved_byte = self._buffer[reserved_index]
 
             if reserved_byte == Reserved.FLAG:
                 # Flag Byte marks the end of a frame
