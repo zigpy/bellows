@@ -3,14 +3,12 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 
-import voluptuous as vol
 from zigpy.exceptions import NetworkNotFormed
 import zigpy.state
 
-import bellows.config
 import bellows.types as t
 
-from . import commands, config
+from . import commands
 from ..v13 import EZSPv13
 
 NULL_NODE_ID = 0xFFFF
@@ -21,10 +19,6 @@ class EZSPv14(EZSPv13):
 
     VERSION = 14
     COMMANDS = commands.COMMANDS
-    SCHEMAS = {
-        bellows.config.CONF_EZSP_CONFIG: vol.Schema(config.EZSP_SCHEMA),
-        bellows.config.CONF_EZSP_POLICIES: vol.Schema(config.EZSP_POLICIES_SCH),
-    }
 
     async def read_address_table(self) -> AsyncGenerator[tuple[t.NWK, t.EUI64]]:
         (status, addr_table_size) = await self.getConfigurationValue(

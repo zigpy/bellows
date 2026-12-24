@@ -4,14 +4,12 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Iterable
 import logging
 
-import voluptuous as vol
 from zigpy.exceptions import NetworkNotFormed
 import zigpy.state
 
-import bellows.config
 import bellows.types as t
 
-from . import commands, config
+from . import commands
 from ..v12 import EZSPv12
 
 LOGGER = logging.getLogger(__name__)
@@ -22,10 +20,6 @@ class EZSPv13(EZSPv12):
 
     VERSION = 13
     COMMANDS = commands.COMMANDS
-    SCHEMAS = {
-        bellows.config.CONF_EZSP_CONFIG: vol.Schema(config.EZSP_SCHEMA),
-        bellows.config.CONF_EZSP_POLICIES: vol.Schema(config.EZSP_POLICIES_SCH),
-    }
 
     # TODO: does this command go in v12 or here?
     async def add_transient_link_key(
