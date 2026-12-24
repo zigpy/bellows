@@ -334,6 +334,9 @@ class EZSP:
         """Send leaveNetwork command and wait for stackStatusHandler frame."""
         stack_status = asyncio.Future()
 
+        # The address table may not survive a network change
+        self._protocol.forget_extended_timeouts()
+
         with self.wait_for_stack_status(t.sl_Status.NETWORK_DOWN) as stack_status:
             status = await self._protocol.leave_network(options=options)
             if status != t.sl_Status.OK:
@@ -358,6 +361,9 @@ class EZSP:
         return functools.partial(self._command, name)
 
     async def formNetwork(self, parameters: t.EmberNetworkParameters) -> None:
+        # The address table may not survive a network change
+        self._protocol.forget_extended_timeouts()
+
         with self.wait_for_stack_status(t.sl_Status.NETWORK_UP) as stack_status:
             v = await self._command("formNetwork", parameters=parameters)
 
@@ -895,6 +901,11 @@ class EZSP:
         self, request: xncp.SendUnicastReq
     ) -> tuple[t.sl_Status, t.uint8_t]:
         """Send a combined unicast command."""
+        if xncp.SendUnicastFlags.EXTENDED_TIMEOUT in request.flags:
+            # The firmware writes the address table on its own, the host's view of the
+            # extended timeout flags is no longer reliable
+            self._protocol.forget_extended_timeouts()
+
         rsp = await self.send_xncp_frame(request)
         return rsp.status, rsp.sequence
 

@@ -164,6 +164,14 @@ class EZSPv14(EZSPv13):
 
         return status, sequence
 
+    async def _set_extended_timeout(
+        self, ieee: t.EUI64, extended_timeout: bool
+    ) -> t.sl_Status:
+        (status,) = await self.setExtendedTimeout(
+            remoteEui64=ieee, extendedTimeout=extended_timeout
+        )
+        return status
+
     async def _get_extended_timeout(self, ieee: t.EUI64) -> bool:
         (status,) = await self.getExtendedTimeout(remoteEui64=ieee)
 

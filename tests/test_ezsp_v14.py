@@ -799,3 +799,117 @@ async def test_send_broadcast_with_alias(ezsp_f) -> None:
             message=b"hello",
         )
     ]
+
+
+async def test_set_extended_timeout_cached(ezsp_f) -> None:
+    """The flag in an address table entry bellows wrote is not read back."""
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f.getExtendedTimeout.return_value = (t.sl_Status.FAIL,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (t.sl_Status.NOT_FOUND, 0xFFFF)
+    ezsp_f.getConfigurationValue.return_value = (t.sl_Status.OK, 8)
+    ezsp_f.replaceAddressTableEntry.return_value = (
+        t.sl_Status.OK,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        0xFFFF,
+        t.Bool.false,
+    )
+    ezsp_f.setExtendedTimeout.return_value = (t.sl_Status.OK,)
+
+    for extended_timeout in (True, True, False, False, True):
+        await ezsp_f.set_extended_timeout(
+            nwk=0x1234, ieee=ieee, extended_timeout=extended_timeout
+        )
+
+    # The stack may set the flag of a sleepy node on its own, so clearing it is
+    # written every time
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 1
+    assert len(ezsp_f.replaceAddressTableEntry.mock_calls) == 1
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=ieee, extendedTimeout=False),
+        call(remoteEui64=ieee, extendedTimeout=False),
+        call(remoteEui64=ieee, extendedTimeout=True),
+    ]
+
+
+async def test_set_extended_timeout_own_entry_write_rejected(ezsp_f) -> None:
+    """A rejected write to bellows' own entry drops the entry."""
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f.getExtendedTimeout.return_value = (t.sl_Status.FAIL,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (t.sl_Status.NOT_FOUND, 0xFFFF)
+    ezsp_f.getConfigurationValue.return_value = (t.sl_Status.OK, 8)
+    ezsp_f.replaceAddressTableEntry.return_value = (
+        t.sl_Status.OK,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        0xFFFF,
+        t.Bool.false,
+    )
+    ezsp_f.setExtendedTimeout.return_value = (t.sl_Status.FAIL,)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=True)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=False)
+
+    assert ezsp_f._address_table_entries == {}
+    assert ezsp_f._extended_timeouts == {}
+
+    # The flag is read again in the same call
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 2
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=True)
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 3
+
+
+async def test_set_extended_timeout_own_entry_write_rejected_rewrites(ezsp_f) -> None:
+    """A rejected write to bellows' own entry still sets the flag for this send."""
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f.getExtendedTimeout.side_effect = [
+        # Unset before the first write
+        (t.sl_Status.FAIL,),
+        # The stack dropped bellows' entry, the flag is now set elsewhere
+        (t.sl_Status.OK,),
+    ]
+    ezsp_f.lookupNodeIdByEui64.return_value = (t.sl_Status.NOT_FOUND, 0xFFFF)
+    ezsp_f.getConfigurationValue.return_value = (t.sl_Status.OK, 8)
+    ezsp_f.replaceAddressTableEntry.return_value = (
+        t.sl_Status.OK,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        0xFFFF,
+        t.Bool.false,
+    )
+    ezsp_f.setExtendedTimeout.return_value = (t.sl_Status.FAIL,)
+
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=True)
+    await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=False)
+
+    assert ezsp_f.setExtendedTimeout.mock_calls == [
+        call(remoteEui64=ieee, extendedTimeout=False)
+    ]
+    assert ezsp_f.replaceAddressTableEntry.mock_calls == [
+        call(
+            addressTableIndex=0,
+            newEui64=ieee,
+            newId=0x1234,
+            newExtendedTimeout=True,
+        ),
+        call(
+            addressTableIndex=1,
+            newEui64=ieee,
+            newId=0x1234,
+            newExtendedTimeout=False,
+        ),
+    ]
+    assert ezsp_f._address_table_entries == {1: ieee}
+
+
+async def test_set_extended_timeout_write_rejected(ezsp_f) -> None:
+    """A rejected write outside bellows' own entries caches nothing."""
+    ieee = t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11")
+    ezsp_f.getExtendedTimeout.return_value = (t.sl_Status.OK,)
+    ezsp_f.lookupNodeIdByEui64.return_value = (t.sl_Status.OK, 0x1234)
+    ezsp_f.setExtendedTimeout.return_value = (t.sl_Status.FAIL,)
+
+    for _ in range(2):
+        await ezsp_f.set_extended_timeout(nwk=0x1234, ieee=ieee, extended_timeout=False)
+
+    assert ezsp_f._extended_timeouts == {}
+    assert len(ezsp_f.getExtendedTimeout.mock_calls) == 2
+    assert len(ezsp_f.setExtendedTimeout.mock_calls) == 2
