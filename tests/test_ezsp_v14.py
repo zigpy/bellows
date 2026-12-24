@@ -128,6 +128,47 @@ async def test_read_address_table(ezsp_f):
     ]
 
 
+@pytest.mark.parametrize(
+    "nwk",
+    [
+        t.EmberDistinguishedNodeId.DISCOVERY_ACTIVE,
+        t.EmberDistinguishedNodeId.UNKNOWN,
+        t.EmberDistinguishedNodeId.TABLE_ENTRY_UNUSED,
+    ],
+)
+async def test_read_address_table_skips_distinguished_node_ids(ezsp_f, nwk):
+    """An entry with a valid EUI64 but no known NWK address is not a device address."""
+
+    def get_addr_table_info(index):
+        return {
+            0: (
+                t.sl_Status.OK,
+                t.EmberNodeId(0x44CB),
+                t.EUI64.convert("cc:cc:cc:ff:fe:e6:8e:ca"),
+            ),
+            1: (
+                t.sl_Status.OK,
+                t.EmberNodeId(nwk),
+                t.EUI64.convert("ec:1b:bd:ff:fe:2f:41:a4"),
+            ),
+        }.get(
+            index,
+            (
+                t.sl_Status.OK,
+                t.EmberNodeId(0xFFFF),
+                t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+            ),
+        )
+
+    ezsp_f.getAddressTableInfo.side_effect = get_addr_table_info
+    ezsp_f.getConfigurationValue.return_value = (t.sl_Status.OK, 2)
+
+    address_table = [key async for key in ezsp_f.read_address_table()]
+    assert address_table == [
+        (0x44CB, t.EUI64.convert("cc:cc:cc:ff:fe:e6:8e:ca")),
+    ]
+
+
 async def test_get_network_key_and_tc_link_key(ezsp_f):
     def export_key(context):
         if context.core_key_type == t.SecurityManagerKeyType.NETWORK:
