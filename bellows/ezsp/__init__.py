@@ -737,13 +737,9 @@ class EZSP:
             )
 
         # Make sure CONFIG_PACKET_BUFFER_COUNT is always set last
-        if t.EzspConfigId.CONFIG_PACKET_BUFFER_COUNT.name in ezsp_config:
-            ezsp_config = {
-                **ezsp_config,
-                t.EzspConfigId.CONFIG_PACKET_BUFFER_COUNT.name: ezsp_config[
-                    t.EzspConfigId.CONFIG_PACKET_BUFFER_COUNT.name
-                ],
-            }
+        buffer_count = t.EzspConfigId.CONFIG_PACKET_BUFFER_COUNT.name
+        if buffer_count in ezsp_config:
+            ezsp_config[buffer_count] = ezsp_config.pop(buffer_count)
 
         # First, set the values
         for cfg in ezsp_values.values():
