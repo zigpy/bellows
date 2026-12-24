@@ -5,7 +5,7 @@ from asyncio import timeout as asyncio_timeout
 from collections.abc import AsyncGenerator
 import contextlib
 import dataclasses
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import importlib.metadata
 import logging
 import os
@@ -73,6 +73,12 @@ MFG_ID_RESET_DELAY = 180
 RESET_ATTEMPT_BACKOFF_TIME = 5
 NETWORK_UP_TIMEOUT_S = 10
 MAX_WATCHDOG_FAILURES = 4
+# The NCP and routers open their permit windows after the join window's timer starts,
+# keep the join keys a little longer so joins at the end of those windows still work
+JOIN_WINDOW_GRACE_S = 2
+# The NCP transmits a GPDF about 20ms after taking it from its queue, but drops some
+# without reporting them
+GPDF_SENT_GRACE_S = 1
 IEEE_PREFIX_MFG_ID = {
     "04:CF:8C": 0x115F,  # Xiaomi
     "54:EF:44": 0x115F,  # Lumi
@@ -134,6 +140,10 @@ class ControllerApplication(zigpy.application.ControllerApplication):
 
         self._req_lock = asyncio.Lock()
         self._packet_capture_channel: int | None = None
+
+        # The NCP queues a single GPDF for all GPDs
+        self._gpdf_lock = asyncio.Lock()
+        self._gpdf_sent: asyncio.Future[None] | None = None
 
     @property
     def controller_event(self):
@@ -741,6 +751,11 @@ class ControllerApplication(zigpy.application.ControllerApplication):
                 proxyTableIndex,
                 gpdCommandPayload,
             )
+        elif frame_name == "dGpSentHandler":
+            # The NCP reports neither the transmit status nor the GPEP handle: both are
+            # always zero. With one GPDF queued at a time, this is the queued one.
+            if self._gpdf_sent is not None and not self._gpdf_sent.done():
+                self._gpdf_sent.set_result(None)
         elif frame_name == "messageSentHandler":
             if self._ezsp.ezsp_version >= 14:
                 (
@@ -1375,7 +1390,19 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             and window.link_keys == link_keys
         ):
             window.timer.cancel()
-            window.timer = loop.call_later(time_s, window.close_event.set)
+
+            # The NCP drops transient keys a fixed time after they are added
+            # (`CONFIG_TRANSIENT_KEY_TIMEOUT_S`), re-add them to cover the extension
+            try:
+                await self._ezsp.refresh_join_link_keys(link_keys=link_keys)
+            except BaseException:
+                # The window has no timer anymore, close it instead of leaking it
+                await self._close_join_window()
+                raise
+
+            window.timer = loop.call_later(
+                time_s + JOIN_WINDOW_GRACE_S, window.close_event.set
+            )
             return
 
         await self._close_join_window()
@@ -1391,7 +1418,7 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         self._join_window = JoinWindow(
             link_keys=link_keys,
             close_event=close_event,
-            timer=loop.call_later(time_s, close_event.set),
+            timer=loop.call_later(time_s + JOIN_WINDOW_GRACE_S, close_event.set),
             task=self.create_task(join_window(), "join_window"),
         )
 
@@ -1434,6 +1461,105 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             return None
 
         await self._multicast.unsubscribe(group_id=group_id, endpoint_id=endpoint_id)
+
+    async def _send_gpdf(
+        self,
+        *,
+        target: zgp_t.SrcID | tuple[zigpy.types.EUI64, int] | None,
+        command_id: zgp_t.GPDCommandID,
+        payload: bytes,
+        channel: int,
+        lifetime: timedelta,
+    ) -> None:
+        """Send a GPDF from the NCP in its GPD's next receive window."""
+        # The NCP only transmits on the operational channel, outside of a GP channel
+        # delivery scan
+        if channel != self.state.network_info.channel:
+            raise zigpy.exceptions.DeliveryError(
+                f"Cannot send a GPDF on channel {channel}"
+            )
+
+        # A Maintenance frame is queued for SrcID 0 (A.1.5.2.2)
+        match target:
+            case None:
+                addr = t.EmberGpAddress(
+                    applicationId=zgp_t.ApplicationID.SrcID,
+                    source_id=zgp_t.SrcID(0x00000000),
+                    source_id_padding=0,
+                    endpoint=0,
+                )
+            case (ieee, endpoint):
+                addr = t.EmberGpAddress(
+                    applicationId=zgp_t.ApplicationID.IEEE,
+                    gpd_eui64=ieee,
+                    endpoint=endpoint,
+                )
+            case _:
+                addr = t.EmberGpAddress(
+                    applicationId=zgp_t.ApplicationID.SrcID,
+                    source_id=target,
+                    source_id_padding=target,
+                    endpoint=0,
+                )
+
+        # The NCP never expires a queued GPDF, which would block every other GPD, so the
+        # GPDF is removed once `lifetime` is up
+        async with self._gpdf_lock:
+            self._gpdf_sent = asyncio.get_running_loop().create_future()
+
+            try:
+                (status,) = await self._ezsp.dGpSend(
+                    action=True,
+                    useCca=False,
+                    addr=addr,
+                    gpdCommandId=command_id,
+                    gpdAsdu=payload,
+                    gpepHandle=0,
+                    # The NCP ignores this, the lifetime is enforced here
+                    gpTxQueueEntryLifetimeMs=min(
+                        lifetime // timedelta(milliseconds=1), 0xFFFF
+                    ),
+                )
+
+                if t.sl_Status.from_ember_status(status) != t.sl_Status.OK:
+                    raise zigpy.exceptions.DeliveryError(
+                        f"Failed to queue GPDF: {status!r}"
+                    )
+
+                try:
+                    async with asyncio_timeout(lifetime.total_seconds()):
+                        await asyncio.shield(self._gpdf_sent)
+                except TimeoutError:
+                    if await self._remove_gpdf(addr):
+                        raise zigpy.exceptions.DeliveryError(
+                            "GPD did not listen before the GPDF expired"
+                        ) from None
+
+                    # Not finding it means the GPD took it meanwhile. Its report must
+                    # not complete the next GPDF.
+                    try:
+                        async with asyncio_timeout(GPDF_SENT_GRACE_S):
+                            await self._gpdf_sent
+                    except TimeoutError:
+                        raise zigpy.exceptions.DeliveryError(
+                            "NCP dropped the GPDF"
+                        ) from None
+            finally:
+                self._gpdf_sent = None
+
+    async def _remove_gpdf(self, addr: t.EmberGpAddress) -> bool:
+        """Remove the GPDF queued for a GPD, returning whether the NCP still held it."""
+        (status,) = await self._ezsp.dGpSend(
+            action=False,
+            useCca=False,
+            addr=addr,
+            gpdCommandId=0x00,
+            gpdAsdu=b"",
+            gpepHandle=0,
+            gpTxQueueEntryLifetimeMs=0,
+        )
+
+        return t.sl_Status.from_ember_status(status) == t.sl_Status.OK
 
     def _handle_id_conflict(self, nwk: t.EmberNodeId) -> None:
         LOGGER.warning("NWK conflict is reported for 0x%04x", nwk)

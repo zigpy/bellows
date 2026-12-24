@@ -389,8 +389,10 @@ class AshProtocol(asyncio.Protocol):
     def eof_received(self):
         self._ezsp_protocol.eof_received()
 
-    def _cancel_pending_data_frames(self, exc: BaseException | None = None):
+    def _cancel_pending_data_frames(self, exc: BaseException | None = None) -> None:
         if exc is None:
+            # Raising an exception stores the traceback on it, so a shared instance would
+            # keep the frames (and with them this connection) alive forever
             exc = RuntimeError("Connection has been closed")
 
         for fut in self._pending_data_frames.values():

@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+from datetime import timedelta
 import importlib.metadata
 import logging
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch, sentinel
@@ -787,6 +788,32 @@ async def test_permit(app):
     assert proto.setPolicy.mock_calls == [POLICY_OPEN, POLICY_CLOSED]
 
 
+async def test_permit_window_grace(app):
+    loop = asyncio.get_running_loop()
+
+    with patch("zigpy.application.ControllerApplication.permit"):
+        start = loop.time()
+        await app.permit(60)
+        first_close = app._join_window.timer.when() - start
+
+        start = loop.time()
+        await app.permit(30)
+        extended_close = app._join_window.timer.when() - start
+
+    # The window stays open a little longer than the network
+    grace = bellows.zigbee.application.JOIN_WINDOW_GRACE_S
+    assert grace > 0
+    assert 60 + grace <= first_close < 60 + grace + 1
+    assert 30 + grace <= extended_close < 30 + grace + 1
+
+    # An explicit close has no grace
+    with patch("zigpy.application.ControllerApplication.permit"):
+        await app.permit(0)
+
+    assert app._join_window is None
+
+
+@patch("bellows.zigbee.application.JOIN_WINDOW_GRACE_S", 0)
 async def test_permit_window_expires(app):
     proto = app._ezsp._protocol
 
@@ -804,6 +831,7 @@ async def test_permit_window_expires(app):
     assert proto.setPolicy.mock_calls == [POLICY_OPEN, POLICY_CLOSED, POLICY_OPEN]
 
 
+@patch("bellows.zigbee.application.JOIN_WINDOW_GRACE_S", 0)
 async def test_permit_extend(app):
     proto = app._ezsp._protocol
 
@@ -815,13 +843,40 @@ async def test_permit_extend(app):
     # The open window is extended, joins are never rejected in between
     assert app._join_window is window
     assert permit_mock.mock_calls == [call(60, None), call(0.01, None)]
-    assert proto.clearTransientLinkKeys.mock_calls == [call()]
     assert proto.setPolicy.mock_calls == [POLICY_OPEN]
+
+    # The NCP times out transient keys, so the extension imports them again in place
+    assert proto.clearTransientLinkKeys.mock_calls == [call()]
+    assert proto.add_transient_link_key.mock_calls == [
+        call(ezsp.WILDCARD_EUI64, ezsp.WELL_KNOWN_LINK_KEY),
+        call(ezsp.WILDCARD_EUI64, ezsp.WELL_KNOWN_LINK_KEY),
+    ]
 
     # The window now closes on the timer of the last call
     await asyncio.wait([window.task])
 
     assert proto.clearTransientLinkKeys.mock_calls == [call(), call()]
+    assert proto.setPolicy.mock_calls == [POLICY_OPEN, POLICY_CLOSED]
+
+
+async def test_permit_extend_failure(app):
+    proto = app._ezsp._protocol
+
+    with patch("zigpy.application.ControllerApplication.permit") as permit_mock:
+        await app.permit(60)
+        window = app._join_window
+
+        proto.add_transient_link_key.return_value = t.sl_Status.FAIL
+
+        with pytest.raises(ControllerError):
+            await app.permit(60)
+
+    # The window is closed rather than left open without its keys or a timer
+    assert app._join_window is None
+    assert window.task.done()
+    assert permit_mock.mock_calls == [call(60, None)]
+    assert proto.add_transient_link_key.await_count == 3
+    assert proto.clearTransientLinkKeys.mock_calls == [call(), call(), call()]
     assert proto.setPolicy.mock_calls == [POLICY_OPEN, POLICY_CLOSED]
 
 
@@ -839,6 +894,13 @@ async def test_permit_switch_link_keys(app, ieee):
         POLICY_OPEN,
         POLICY_CLOSED,
         POLICY_INSTALL_CODES_ONLY,
+    ]
+
+    # The extension adds the install code key again
+    assert proto.add_transient_link_key.mock_calls == [
+        call(ezsp.WILDCARD_EUI64, ezsp.WELL_KNOWN_LINK_KEY),
+        call(ieee, key),
+        call(ieee, key),
     ]
 
     with patch("zigpy.application.ControllerApplication.permit"):
@@ -3421,3 +3483,197 @@ def test_frame_handler_gp_security_failure(app: ControllerApplication) -> None:
         app.ezsp_callback_handler("gpepIncomingMessageHandler", list(args.values()))
 
     assert len(gp_packet_received.mock_calls) == 0
+
+
+GPD_SRC_ID = zgp_t.SrcID(0x12345678)
+GPD_IEEE = zigpy_t.EUI64.convert("00:11:22:33:44:55:66:77")
+
+
+async def send_gpdf(
+    app: ControllerApplication,
+    target: zgp_t.SrcID | tuple[zigpy_t.EUI64, int] | None = GPD_SRC_ID,
+    *,
+    channel: int = 25,
+    lifetime: timedelta = timedelta(seconds=20),
+) -> None:
+    await app.send_gpdf(
+        target=target,
+        command_id=zgp_t.GPDCommandID(0xFE),
+        payload=b"\x00",
+        channel=channel,
+        lifetime=lifetime,
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "addr"),
+    [
+        # The NCP reads the second copy of the SrcID
+        (
+            zgp_t.SrcID(0x12345678),
+            t.EmberGpAddress(
+                applicationId=zgp_t.ApplicationID.SrcID,
+                source_id=zgp_t.SrcID(0x12345678),
+                source_id_padding=0x12345678,
+                endpoint=0,
+            ),
+        ),
+        (
+            (GPD_IEEE, 0x01),
+            t.EmberGpAddress(
+                applicationId=zgp_t.ApplicationID.IEEE,
+                gpd_eui64=GPD_IEEE,
+                endpoint=0x01,
+            ),
+        ),
+        # A Maintenance frame is queued for SrcID 0
+        (
+            None,
+            t.EmberGpAddress(
+                applicationId=zgp_t.ApplicationID.SrcID,
+                source_id=zgp_t.SrcID(0x00000000),
+                source_id_padding=0,
+                endpoint=0,
+            ),
+        ),
+    ],
+)
+async def test_send_gpdf(
+    app: ControllerApplication,
+    target: zgp_t.SrcID | tuple[zigpy_t.EUI64, int] | None,
+    addr: t.EmberGpAddress,
+) -> None:
+    """A GPDF is queued in the NCP and sent once the NCP reports it."""
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock(return_value=[t.EmberStatus.SUCCESS])
+
+    task = asyncio.create_task(send_gpdf(app, target))
+    await asyncio.sleep(0.01)
+    assert not task.done()
+
+    # The NCP reports neither a status nor the handle
+    app.ezsp_callback_handler("dGpSentHandler", [t.EmberStatus.SUCCESS, 0])
+    await task
+
+    assert app._ezsp.dGpSend.mock_calls == [
+        call(
+            action=True,
+            useCca=False,
+            addr=addr,
+            gpdCommandId=zgp_t.GPDCommandID(0xFE),
+            gpdAsdu=b"\x00",
+            gpepHandle=0,
+            gpTxQueueEntryLifetimeMs=20_000,
+        )
+    ]
+
+
+async def test_send_gpdf_long_lifetime(app: ControllerApplication) -> None:
+    """A lifetime longer than the NCP's field is clamped."""
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock(return_value=[t.EmberStatus.SUCCESS])
+
+    task = asyncio.create_task(send_gpdf(app, lifetime=timedelta(minutes=5)))
+    await asyncio.sleep(0.01)
+    app.ezsp_callback_handler("dGpSentHandler", [t.EmberStatus.SUCCESS, 0])
+    await task
+
+    [queue] = app._ezsp.dGpSend.mock_calls
+    assert queue.kwargs["gpTxQueueEntryLifetimeMs"] == 0xFFFF
+
+
+async def test_send_gpdf_one_at_a_time(app: ControllerApplication) -> None:
+    """The NCP queues one GPDF for all GPDs, so a second one waits for the first."""
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock(return_value=[t.EmberStatus.SUCCESS])
+
+    first = asyncio.create_task(send_gpdf(app, zgp_t.SrcID(0x00000001)))
+    second = asyncio.create_task(send_gpdf(app, zgp_t.SrcID(0x00000002)))
+    await asyncio.sleep(0.01)
+    assert len(app._ezsp.dGpSend.mock_calls) == 1
+
+    app.ezsp_callback_handler("dGpSentHandler", [t.EmberStatus.SUCCESS, 0])
+    await first
+    await asyncio.sleep(0.01)
+    assert len(app._ezsp.dGpSend.mock_calls) == 2
+    assert not second.done()
+
+    app.ezsp_callback_handler("dGpSentHandler", [t.EmberStatus.SUCCESS, 0])
+    await second
+
+
+async def test_send_gpdf_expired(app: ControllerApplication) -> None:
+    """The NCP never expires a GPDF, so it is removed once its lifetime is up."""
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock(return_value=[t.EmberStatus.SUCCESS])
+
+    with pytest.raises(zigpy.exceptions.DeliveryError, match="expired"):
+        await send_gpdf(app, lifetime=timedelta(milliseconds=10))
+
+    [_, removal] = app._ezsp.dGpSend.mock_calls
+    assert removal.kwargs["action"] is False
+    assert removal.kwargs["addr"].source_id == 0x12345678
+
+
+async def test_send_gpdf_sent_while_expiring(app: ControllerApplication) -> None:
+    """A GPDF the NCP no longer holds when it expires is sent shortly after."""
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock(
+        side_effect=[
+            [t.EmberStatus.SUCCESS],
+            [t.EmberStatus.ERR_FATAL],
+            [t.EmberStatus.SUCCESS],
+        ]
+    )
+
+    asyncio.get_running_loop().call_later(
+        0.05, app.ezsp_callback_handler, "dGpSentHandler", [t.EmberStatus.SUCCESS, 0]
+    )
+    await send_gpdf(app, lifetime=timedelta(milliseconds=10))
+
+    # The report did not complete the next GPDF
+    task = asyncio.create_task(send_gpdf(app))
+    await asyncio.sleep(0.1)
+    assert not task.done()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_send_gpdf_dropped_while_expiring(app: ControllerApplication) -> None:
+    """A GPDF the NCP took from its queue but never reported was dropped."""
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock(
+        side_effect=[[t.EmberStatus.SUCCESS], [t.EmberStatus.ERR_FATAL]]
+    )
+
+    with (
+        patch("bellows.zigbee.application.GPDF_SENT_GRACE_S", 0.01),
+        pytest.raises(zigpy.exceptions.DeliveryError, match="dropped"),
+    ):
+        await send_gpdf(app, lifetime=timedelta(milliseconds=10))
+
+
+async def test_send_gpdf_not_queued(app: ControllerApplication) -> None:
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock(return_value=[t.EmberStatus.ERR_FATAL])
+
+    with pytest.raises(zigpy.exceptions.DeliveryError, match="Failed to queue"):
+        await send_gpdf(app)
+
+
+async def test_send_gpdf_other_channel(app: ControllerApplication) -> None:
+    """The NCP cannot send a GPDF off the operational channel."""
+    app.state.network_info.channel = 25
+    app._ezsp.dGpSend = AsyncMock()
+
+    with pytest.raises(zigpy.exceptions.DeliveryError, match="channel 15"):
+        await send_gpdf(app, channel=15)
+
+    assert len(app._ezsp.dGpSend.mock_calls) == 0
+
+
+def test_gpdf_sent_without_pending(app: ControllerApplication) -> None:
+    """A GPDF sent after it was given up on is ignored."""
+    app.ezsp_callback_handler("dGpSentHandler", [t.EmberStatus.SUCCESS, 0])
