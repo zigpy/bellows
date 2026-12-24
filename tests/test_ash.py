@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from asyncio import timeout as asyncio_timeout
+import gc
 import logging
 import random
 from unittest.mock import MagicMock, call, patch
+import weakref
 
 import pytest
 
@@ -657,6 +659,36 @@ async def test_rstack_cancels_pending_frames() -> None:
         await send_task
 
     assert exc_info.value.code == t.NcpResetCode.RESET_POWER_ON
+
+
+async def test_connection_lost_releases_protocol() -> None:
+    """Test that a connection lost with a frame in flight does not leak the protocol."""
+
+    async def lose_connection() -> weakref.ref[ash.AshProtocol]:
+        transport = MagicMock()
+        transport.is_closing.return_value = False
+
+        protocol = ash.AshProtocol(MagicMock())
+        protocol.connection_made(transport)
+        protocol._ncp_state = ash.NcpState.CONNECTED
+
+        task = asyncio.create_task(protocol.send_data(b"test"))
+        async with asyncio_timeout(1):
+            while not protocol._pending_data_frames:
+                await asyncio.sleep(0)
+
+        protocol.connection_lost(None)
+
+        with pytest.raises(RuntimeError, match="Connection has been closed"):
+            await task
+
+        return weakref.ref(protocol)
+
+    refs = [await lose_connection() for _ in range(3)]
+    await asyncio.sleep(0)
+    gc.collect()
+
+    assert [ref() for ref in refs] == [None, None, None]
 
 
 async def test_reject_condition_prevents_nak_amplification(caplog) -> None:
