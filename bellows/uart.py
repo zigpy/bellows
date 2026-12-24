@@ -526,11 +526,13 @@ class IsolatedGateway:
                     if not self._connected.done():
                         self._connected.set_exception(exc)
                 case Done(id=id, result=result):
-                    if id in self._requests:
-                        self._requests.pop(id).set_result(result)
+                    future = self._requests.pop(id, None)
+                    if future is not None and not future.done():
+                        future.set_result(result)
                 case Failed(id=id, exc=exc):
-                    if id in self._requests:
-                        self._requests.pop(id).set_exception(exc)
+                    future = self._requests.pop(id, None)
+                    if future is not None and not future.done():
+                        future.set_exception(exc)
                 case FrameReceived(data=data):
                     self._api.frame_received(data)
                 case FailedState(code=code):
@@ -555,7 +557,8 @@ class IsolatedGateway:
 
         # Requests the worker cancelled while shutting down, instead of answering
         for future in self._requests.values():
-            future.set_exception(self._disconnected_error())
+            if not future.done():
+                future.set_exception(self._disconnected_error())
 
         self._requests.clear()
 
@@ -591,7 +594,7 @@ class IsolatedGateway:
             return await future
         except asyncio.CancelledError:
             # Our caller gave up; a reply arriving later is dropped
-            del self._requests[id]
+            self._requests.pop(id, None)
 
             if not self._closed:
                 _write(self._writer, Cancel(id))
