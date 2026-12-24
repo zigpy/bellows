@@ -51,6 +51,73 @@ async def fix_invalid_tclk_partner_ieee(ezsp: EZSP) -> bool:
     return True
 
 
+async def fix_duplicate_children(ezsp: EZSP) -> bool:
+    """Remove duplicate child table entries left behind by a restore."""
+
+    # When the network starts, the stack counts every child entry it loaded from NVRAM,
+    # duplicates included. The count is zero until the network is running.
+    (child_count, _, _) = await ezsp.getParentChildParameters()
+
+    if child_count == 0:
+        return False
+
+    (status, max_children) = await ezsp.getConfigurationValue(
+        configId=t.EzspConfigId.CONFIG_MAX_END_DEVICE_CHILDREN
+    )
+    assert t.sl_Status.from_ember_status(status) == t.sl_Status.OK
+
+    seen: set[t.EUI64] = set()
+    valid_entries = 0
+    fixed = False
+
+    for index in range(max_children):
+        # Every loaded entry has been seen, the rest of the table is unused
+        if valid_entries == child_count:
+            break
+
+        try:
+            rsp = await ezsp.getTokenData(
+                token=t.NV3KeyId.NVM3KEY_STACK_CHILD_TABLE, index=index
+            )
+            assert t.sl_Status.from_ember_status(rsp.status) == t.sl_Status.OK
+        except (InvalidCommandError, AttributeError, AssertionError):
+            LOGGER.debug(
+                "NV3 interface not available in this firmware, please upgrade!"
+            )
+            return fixed
+
+        entry, remaining = t.NV3ChildTableEntry.deserialize(rsp.value)
+        assert not remaining
+
+        # The stack only loads entries with a valid node ID on startup. Erased entries
+        # keep their EUI64, so they must not count as duplicates.
+        if not 0x0000 < entry.id < 0xFFF8:
+            continue
+
+        valid_entries += 1
+
+        # The stack's child lookups find the lowest index first, so keep that one
+        if entry.eui64 not in seen:
+            seen.add(entry.eui64)
+            continue
+
+        LOGGER.warning(
+            "Removing duplicate child %s (%s) at index %d", entry.eui64, entry.id, index
+        )
+
+        # This is how the stack itself erases a child entry
+        (status,) = await ezsp.setTokenData(
+            token=t.NV3KeyId.NVM3KEY_STACK_CHILD_TABLE,
+            index=index,
+            token_data=entry.replace(id=t.NWK(0x0000)).serialize(),
+        )
+        assert t.sl_Status.from_ember_status(status) == t.sl_Status.OK
+
+        fixed = True
+
+    return fixed
+
+
 async def update_tx_power(ezsp: EZSP, tx_power: int) -> bool:
     """Persist transmit power in NVRAM."""
 

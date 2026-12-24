@@ -176,6 +176,148 @@ async def test_fix_invalid_tclk_all_versions(
         assert "NV3 interface not available in this firmware" in caplog.text
 
 
+def child_token(eui64: str, nwk: int) -> GetTokenDataRsp:
+    return GetTokenDataRsp(
+        status=t.EmberStatus.SUCCESS,
+        value=t.NV3ChildTableEntry(
+            eui64=t.EUI64.convert(eui64), id=t.NWK(nwk), flags=0x80
+        ).serialize(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "child_count", "reads", "removed"),
+    [
+        # No children, the table is not read
+        (
+            [
+                child_token("00:11:22:33:44:55:66:00", 0x0000),
+            ],
+            0,
+            0,
+            [],
+        ),
+        # No duplicates, the scan stops after the last loaded entry
+        (
+            [
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+                child_token("00:11:22:33:44:55:66:01", 0x1001),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
+            ],
+            2,
+            2,
+            [],
+        ),
+        # Erased and invalid entries keep their EUI64 but are not loaded by the stack
+        (
+            [
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+                child_token("00:11:22:33:44:55:66:00", 0x0000),
+                child_token("00:11:22:33:44:55:66:00", 0xFFF8),
+                child_token("00:11:22:33:44:55:66:00", 0xFFFF),
+                child_token("00:11:22:33:44:55:66:01", 0x1001),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
+            ],
+            2,
+            5,
+            [],
+        ),
+        # Duplicates count towards the child count, including one with a different
+        # NWK address
+        (
+            [
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+                child_token("00:11:22:33:44:55:66:01", 0x1001),
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
+                child_token("00:11:22:33:44:55:66:01", 0x2001),
+                child_token("00:00:00:00:00:00:00:00", 0x0000),
+            ],
+            4,
+            5,
+            [2, 4],
+        ),
+        # The scan never reads past the end of the table
+        (
+            [
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+                child_token("00:11:22:33:44:55:66:00", 0x1000),
+            ],
+            3,
+            2,
+            [1],
+        ),
+    ],
+)
+async def test_fix_duplicate_children(
+    ezsp_f: EZSP,
+    tokens: list[GetTokenDataRsp],
+    child_count: int,
+    reads: int,
+    removed: list[int],
+    caplog,
+) -> None:
+    """Test that duplicate child table entries are erased."""
+    ezsp_f.getParentChildParameters = AsyncMock(
+        return_value=[child_count, t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"), 0xFFFF]
+    )
+    ezsp_f.getConfigurationValue = AsyncMock(
+        return_value=[t.EmberStatus.SUCCESS, len(tokens)]
+    )
+    ezsp_f.getTokenData = AsyncMock(side_effect=tokens)
+    ezsp_f.setTokenData = AsyncMock(return_value=[t.EmberStatus.SUCCESS])
+
+    with caplog.at_level(logging.WARNING):
+        assert await repairs.fix_duplicate_children(ezsp_f) is bool(removed)
+
+    assert ezsp_f.getParentChildParameters.mock_calls == [call()]
+
+    if child_count == 0:
+        assert len(ezsp_f.getConfigurationValue.mock_calls) == 0
+    else:
+        assert ezsp_f.getConfigurationValue.mock_calls == [
+            call(configId=t.EzspConfigId.CONFIG_MAX_END_DEVICE_CHILDREN)
+        ]
+
+    assert ezsp_f.getTokenData.mock_calls == [
+        call(token=t.NV3KeyId.NVM3KEY_STACK_CHILD_TABLE, index=index)
+        for index in range(reads)
+    ]
+
+    expected_calls = []
+
+    for index in removed:
+        entry, _ = t.NV3ChildTableEntry.deserialize(tokens[index].value)
+        expected_calls.append(
+            call(
+                token=t.NV3KeyId.NVM3KEY_STACK_CHILD_TABLE,
+                index=index,
+                token_data=entry.replace(id=t.NWK(0x0000)).serialize(),
+            )
+        )
+
+    assert ezsp_f.setTokenData.mock_calls == expected_calls
+    assert caplog.text.count("Removing duplicate child") == len(removed)
+
+
+async def test_fix_duplicate_children_old_firmware(ezsp_f: EZSP, caplog) -> None:
+    """Test that nothing is done when the firmware has no NV3 interface."""
+    ezsp_f.getParentChildParameters = AsyncMock(
+        return_value=[1, t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"), 0xFFFF]
+    )
+    ezsp_f.getConfigurationValue = AsyncMock(return_value=[t.EmberStatus.SUCCESS, 32])
+    ezsp_f.getTokenData = AsyncMock(side_effect=InvalidCommandError())
+    ezsp_f.setTokenData = AsyncMock()
+
+    with caplog.at_level(logging.DEBUG):
+        assert await repairs.fix_duplicate_children(ezsp_f) is False
+
+    assert "NV3 interface not available in this firmware" in caplog.text
+    assert len(ezsp_f.getTokenData.mock_calls) == 1
+    assert len(ezsp_f.setTokenData.mock_calls) == 0
+
+
 async def test_update_tx_power(ezsp_f: EZSP, caplog) -> None:
     """Test update_tx_power behavior in various scenarios."""
     token_data = t.NV3StackNodeData(
