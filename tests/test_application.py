@@ -1405,6 +1405,23 @@ async def test_send_packet_unicast_extended_timeout_without_acks(app, ieee, pack
     ]
 
 
+@pytest.mark.parametrize("extended_timeout", [False, True])
+async def test_send_packet_unicast_confirmation_timeout(
+    app, monkeypatch, packet, extended_timeout
+):
+    """Packets to sleepy devices wait longer for the confirmation."""
+    # The first one expires immediately, the second one never does
+    monkeypatch.setattr(bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS", 0)
+    monkeypatch.setattr(
+        bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_BATTERY", None
+    )
+
+    with contextlib.nullcontext() if extended_timeout else pytest.raises(TimeoutError):
+        await _test_send_packet_unicast(
+            app, packet.replace(extended_timeout=extended_timeout)
+        )
+
+
 async def test_send_packet_unicast_force_route_discovery(app, packet):
     await _test_send_packet_unicast(
         app,
@@ -2753,7 +2770,18 @@ async def test_write_network_info(
     assert app._ezsp._protocol.write_aps_frame_counter.mock_calls == [
         call(zigpy_backup.network_info.tc_link_key.tx_counter)
     ]
+    assert app._ezsp._protocol.write_link_keys.await_args_list == [
+        call(zigpy_backup.network_info.key_table)
+    ]
     assert app._ezsp._protocol.clear_gp_tables.mock_calls == [call()]
+
+    # Devices keep the link keys derived from the hashed TCLK, it must not change
+    (set_security,) = app._ezsp._protocol.setInitialSecurityState.mock_calls
+    security = set_security.kwargs["state"]
+    assert security.preconfiguredKey == t.KeyData(b"thehashedlinkkey")
+    assert security.networkKey == zigpy_backup.network_info.network_key.key
+    assert security.networkKeySequenceNumber == 1
+
     assert app._ezsp._protocol.formNetwork.mock_calls == [
         call(
             parameters=t.EmberNetworkParameters(
@@ -2768,6 +2796,18 @@ async def test_write_network_info(
             )
         )
     ]
+
+
+async def test_reset_writes_config(make_app) -> None:
+    """The NCP forgets its config when it is reset."""
+    app = make_app({config.CONF_EZSP_CONFIG: {"CONFIG_MULTICAST_TABLE_SIZE": 32}})
+
+    with patch.object(app._ezsp, "write_config") as write_config:
+        app._ezsp.startup_reset.side_effect = lambda: write_config.reset_mock()
+        await app._reset()
+
+    assert app._ezsp.startup_reset.await_count == 1
+    assert write_config.await_args_list == [call({"CONFIG_MULTICAST_TABLE_SIZE": 32})]
 
 
 async def test_write_network_info_unsupported_tx_power(

@@ -1150,10 +1150,10 @@ async def test_cfg_initialize_skip():
         await ezsp.write_config({"CONFIG_END_DEVICE_POLL_TIMEOUT": None})
 
         # Config not set when it is explicitly disabled
-        with pytest.raises(AssertionError):
-            ezsp.setConfigurationValue.assert_called_with(
-                configId=t.EzspConfigId.CONFIG_END_DEVICE_POLL_TIMEOUT, value=ANY
-            )
+        assert (
+            call(configId=t.EzspConfigId.CONFIG_END_DEVICE_POLL_TIMEOUT, value=ANY)
+            not in ezsp.setConfigurationValue.mock_calls
+        )
 
     with p1, p2:
         await ezsp.write_config({"CONFIG_MULTICAST_TABLE_SIZE": 123})
@@ -1170,6 +1170,22 @@ async def test_cfg_initialize_skip():
         ezsp.setConfigurationValue.assert_any_call(
             configId=t.EzspConfigId.CONFIG_END_DEVICE_POLL_TIMEOUT, value=ANY
         )
+
+
+async def test_config_tables_not_shrunk():
+    """Table sizes compiled into the firmware are only ever increased."""
+
+    ezsp = await make_connected_ezsp(version=4)
+
+    ezsp.getConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS, 200))
+    ezsp.setConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS,))
+
+    await ezsp.write_config({})
+
+    written = {c.kwargs["configId"] for c in ezsp.setConfigurationValue.mock_calls}
+    assert t.EzspConfigId.CONFIG_STACK_PROFILE in written
+    assert t.EzspConfigId.CONFIG_MULTICAST_TABLE_SIZE not in written
+    assert t.EzspConfigId.CONFIG_KEY_TABLE_SIZE not in written
 
 
 async def test_unsupported_ezsp_version_startup(caplog):
