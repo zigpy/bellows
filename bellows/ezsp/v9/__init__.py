@@ -3,12 +3,9 @@ from __future__ import annotations
 
 import logging
 
-import voluptuous as vol
-
-import bellows.config
 import bellows.types as t
 
-from . import commands, config
+from . import commands
 from ..v8 import EZSPv8
 
 LOGGER = logging.getLogger(__name__)
@@ -19,10 +16,6 @@ class EZSPv9(EZSPv8):
 
     VERSION = 9
     COMMANDS = commands.COMMANDS
-    SCHEMAS = {
-        bellows.config.CONF_EZSP_CONFIG: vol.Schema(config.EZSP_SCHEMA),
-        bellows.config.CONF_EZSP_POLICIES: vol.Schema(config.EZSP_POLICIES_SCH),
-    }
 
     async def write_child_data(self, children: dict[t.EUI64, t.NWK]) -> None:
         for index, (eui64, nwk) in enumerate(children.items()):
