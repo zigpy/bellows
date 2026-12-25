@@ -13,6 +13,17 @@ class GetTokenDataRsp(Struct):
 
 COMMANDS = {
     **COMMANDS_v8,
+    "startScan": (
+        0x001A,
+        {
+            "scanType": t.EzspNetworkScanType,
+            "channelMask": t.Channels,
+            "duration": t.uint8_t,
+        },
+        {
+            "status": t.sl_Status,
+        },
+    ),
     "setChildData": (
         0x00AC,
         {
