@@ -591,7 +591,7 @@ async def test_connect_suppress_acks(path, suppressed, monkeypatch):
         path=path,
         baudrate=115200,
         flow_control=None,
-        use_thread=False,
+        isolated=False,
     )
 
     assert len(protocols) == 1
@@ -627,7 +627,7 @@ async def test_connect_requests_ackless_mode(path, requests_mode, monkeypatch):
         path=path,
         baudrate=115200,
         flow_control=None,
-        use_thread=False,
+        isolated=False,
     )
 
     assert kwargs_seen.get("mode") == (uart.ACKLESS_MODE if requests_mode else None)
@@ -1237,3 +1237,24 @@ async def test_isolated_gaierror_preserved(workers):
         await uart.connect(MagicMock(), **DEVICE)
 
     assert workers.tasks[0].done()
+
+
+async def test_isolated_worker_exits_before_log_sync_starts():
+    """Worker dying on startup before _log_sync starts raises ConnectionResetError, not CancelledError."""
+    loop = asyncio.get_running_loop()
+    fake_process = MagicMock()
+    fake_process.exitcode = 1
+    worker_complete = loop.create_future()
+    worker_complete.set_result(None)
+
+    async def dead_worker(loop, sock, *args):
+        sock.close()
+        return fake_process, worker_complete
+
+    with (
+        patch.object(uart, "_launch_worker", side_effect=dead_worker),
+        pytest.raises(ConnectionResetError, match="Worker exited before connecting"),
+    ):
+        await uart.connect(MagicMock(), **DEVICE)
+
+    fake_process.close.assert_called_once_with()

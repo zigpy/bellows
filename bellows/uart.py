@@ -703,7 +703,7 @@ class IsolatedGateway:
     async def _finish(self) -> None:
         if self._log_sync is not None:
             self._log_sync.cancel()
-            await asyncio.shield(self._log_sync)
+            await asyncio.wait([self._log_sync])
 
         await asyncio.shield(self._worker_complete)
 
@@ -768,12 +768,7 @@ async def connect(
     baudrate: int,
     flow_control: str | None,
     isolated: bool = True,
-    use_thread: bool | None = None,
 ):
-    # Backwards compatibility
-    if use_thread is not None:
-        isolated = use_thread
-
     # `esphome-hass://` is an in-process Home Assistant transport hook and cannot cross
     # a subprocess boundary; it already runs in ACKLESS_MODE via ESPHome auto-ACKing.
     if not isolated or urllib.parse.urlparse(path).scheme == "esphome-hass":
