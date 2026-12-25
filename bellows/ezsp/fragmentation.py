@@ -9,8 +9,8 @@ import logging
 
 LOGGER = logging.getLogger(__name__)
 
-# The maximum time (in seconds) we wait for all fragments of a given message.
-# If not all fragments arrive within this time, we discard the partial data.
+# The maximum time (in seconds) we wait for the next fragment of a given message. If
+# none arrives within this time, we discard the partial data.
 FRAGMENT_TIMEOUT = 10
 
 # store partial data keyed by (sender, aps_sequence, profile_id, cluster_id)
@@ -87,6 +87,10 @@ class FragmentManager:
         )
 
         entry.add_fragment(fragment_index, payload)
+
+        # Every fragment restarts the timeout
+        if (timer := self._cleanup_timers.pop(key, None)) is not None:
+            timer.cancel()
 
         loop = asyncio.get_running_loop()
         self._cleanup_timers[key] = loop.call_later(
