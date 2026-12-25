@@ -2490,20 +2490,53 @@ async def test_energy_scanning_partial(app):
     assert results == {c: map_rssi_to_energy(c) for c in [11, 13, 14, 15, 20, 25, 26]}
 
 
-async def test_connect_failure(app: ControllerApplication) -> None:
+@pytest.mark.parametrize("step", ["connect", "write_config"])
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_connect_failure(
+    app: ControllerApplication, error: type[BaseException], step: str
+) -> None:
     """Test that a failure to connect propagates."""
     ezsp = app._ezsp
-    app._ezsp.write_config = AsyncMock(side_effect=OSError())
+    app._ezsp.write_config = AsyncMock()
     app._ezsp.connect = AsyncMock()
+    getattr(app._ezsp, step).side_effect = error()
     app._ezsp = None
 
     with patch("bellows.ezsp.EZSP", return_value=ezsp):
-        with pytest.raises(OSError):
+        with pytest.raises(error):
             await app.connect()
 
     assert app._ezsp is None
 
     assert len(ezsp.disconnect.mock_calls) == 1
+
+
+async def test_connect_failure_disconnect_failure(
+    app: ControllerApplication, caplog
+) -> None:
+    """Test that a failing disconnect after a connection failure doesn't mask it."""
+    ezsp = app._ezsp
+    app._ezsp.write_config = AsyncMock(side_effect=OSError("Connection failed"))
+    app._ezsp.connect = AsyncMock()
+    app._ezsp.disconnect = AsyncMock(side_effect=RuntimeError("Uh oh"))
+    app._ezsp = None
+
+    with patch("bellows.ezsp.EZSP", return_value=ezsp):
+        with pytest.raises(OSError, match="Connection failed"):
+            await app.connect()
+
+    assert app._ezsp is None
+    assert "Failed to disconnect after a connection failure" in caplog.text
+
+
+async def test_disconnect_failure(app: ControllerApplication) -> None:
+    """Test that EZSP is dropped even when disconnecting fails."""
+    app._ezsp.disconnect = AsyncMock(side_effect=RuntimeError("Uh oh"))
+
+    with pytest.raises(RuntimeError):
+        await app.disconnect()
+
+    assert app._ezsp is None
 
 
 async def test_repair_tclk_partner_ieee(

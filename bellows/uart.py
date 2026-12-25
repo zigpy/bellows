@@ -119,12 +119,19 @@ class Gateway(zigpy.serial.SerialProtocol):
             return await self._reset_future
 
 
-async def _connect(config, api):
+async def _connect(config, api, thread=None):
     loop = asyncio.get_event_loop()
 
     connection_done_future = loop.create_future()
 
     path = config[zigpy.config.CONF_DEVICE_PATH]
+
+    if thread is not None:
+        # Attach the callback here, on the loop that resolves the future. Attaching
+        # from the caller's thread once the connection is already lost would queue it
+        # with a plain `call_soon` that never wakes this loop: the thread would then
+        # sleep in `select()` until something else happens to be dispatched to it.
+        connection_done_future.add_done_callback(lambda _: thread.force_stop())
 
     gateway = Gateway(api, connection_done_future)
     # serialx opens an ESPHome port in the mode we ask for or raises, so whether the tap
@@ -164,14 +171,49 @@ async def connect(config, api, use_thread=True):
         api = ThreadsafeProxy(api, asyncio.get_event_loop())
         thread = EventLoopThread()
         await thread.start()
+
+        attempt = None
+
+        async def run_attempt():
+            nonlocal attempt
+            attempt = asyncio.current_task()
+            return await _connect(config, api, thread)
+
+        async def abandon_attempt():
+            # The cancelled attempt still needs its loop to close the port
+            if attempt is not None:
+                await asyncio.wait([attempt])
+
+            if attempt is None or attempt.cancelled() or attempt.exception():
+                thread.force_stop()
+            else:
+                # It finished before it could be cancelled. Closing the connection
+                # stops the thread.
+                gateway, _ = attempt.result()
+                gateway.close()
+
         try:
-            protocol, connection_done = await thread.run_coroutine_threadsafe(
-                _connect(config, api)
-            )
+            protocol, _ = await thread.run_coroutine_threadsafe(run_attempt())
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                # The loop is already gone if the connection was lost in the meantime
+                if (loop := thread.loop) is not None:
+                    abandoning = abandon_attempt()
+                    try:
+                        asyncio.run_coroutine_threadsafe(abandoning, loop)
+                    except RuntimeError:
+                        abandoning.close()
+                raise
+
+            # Not our caller: the worker is stopping, which cancelled `_connect()`,
+            # because the connection was lost before it returned. Should anything else
+            # have cancelled it, the thread has to stop as well.
+            thread.force_stop()
+            raise ConnectionResetError("Connection was lost while connecting") from None
         except Exception:
             thread.force_stop()
             raise
-        connection_done.add_done_callback(lambda _: thread.force_stop())
     else:
         protocol, _ = await _connect(config, api)
     return protocol
