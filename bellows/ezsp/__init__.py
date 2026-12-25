@@ -286,7 +286,16 @@ class EZSP:
             # A gateway whose transport already closed has nothing left to close, and
             # its worker loop may be gone: don't call into it
             if not self._transport_closed:
-                await self._gw.disconnect()
+                # Shielded because the gateway is dropped below: a caller cancelling us
+                # stops waiting for the port to close, but it is still closed
+                await asyncio.shield(self._gw.disconnect())
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+
+            # Not our caller: a gateway in its own thread cancels the work dispatched to
+            # it when its transport closes, which is all we were waiting for
         finally:
             self._gw = None
 

@@ -52,7 +52,15 @@ class EventLoopThread:
         )
         self.thread_complete = thread_complete
         current_loop.call_soon(executor.shutdown, False)
-        await thread_started_future
+
+        try:
+            # Shielded because the thread comes up even if nobody waits for it anymore
+            await asyncio.shield(thread_started_future)
+        except asyncio.CancelledError:
+            # There is no loop to stop until then
+            thread_started_future.add_done_callback(lambda _: self.force_stop())
+            raise
+
         return thread_complete
 
     def force_stop(self):

@@ -126,6 +126,82 @@ async def test_disconnect_drops_gateway_on_failure(ezsp_f):
     assert ezsp_f._gw is None
 
 
+async def test_disconnect_cancelled_by_caller_still_closes_port():
+    """A cancelled `disconnect()` still closes the port and stops the worker thread.
+
+    The worker is busy, so the cancellation comes before it got to closing anything.
+    """
+    client_gone = asyncio.Event()
+
+    async def handle_client(reader, writer):
+        await reader.read()
+        client_gone.set()
+        writer.close()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    device_config = {
+        **DEVICE_CONFIG,
+        zigpy.config.CONF_DEVICE_PATH: f"socket://127.0.0.1:{port}",
+        zigpy.config.CONF_DEVICE_FLOW_CONTROL: None,
+    }
+
+    ezsp = EZSP(device_config)
+    gw = ezsp._gw = await uart.connect(device_config, ezsp, use_thread=True)
+    worker_busy = threading.Event()
+
+    try:
+        gw._obj_loop.call_soon_threadsafe(worker_busy.wait, 5)
+
+        disconnect_task = asyncio.ensure_future(ezsp.disconnect())
+        await asyncio.sleep(0)
+        disconnect_task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await disconnect_task
+
+        assert ezsp._gw is None
+        worker_busy.set()
+
+        async with asyncio_timeout(1):
+            await client_gone.wait()
+
+        [t.join(1) for t in threading.enumerate() if "bellows" in t.name]
+        assert [t for t in threading.enumerate() if "bellows" in t.name] == []
+    finally:
+        # Never leave a stuck worker behind, even when this fails: it would hang the
+        # interpreter at exit
+        worker_busy.set()
+        if not gw._obj_loop.is_closed():
+            gw._obj_loop.call_soon_threadsafe(gw._obj.close)
+        server.close()
+
+
+async def test_disconnect_cancelled_by_worker_teardown(ezsp_f):
+    """The worker stopping while it closes the gateway is not a cancelled caller."""
+    ezsp_f._gw.disconnect = AsyncMock(side_effect=asyncio.CancelledError())
+
+    await ezsp_f.disconnect()
+
+    assert ezsp_f._gw is None
+
+
+async def test_startup_error_kept_when_worker_teardown_cancels_disconnect():
+    """Disconnecting after a failed startup doesn't replace the error with a cancel."""
+    gw = MagicMock()
+    gw.disconnect = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with patch("bellows.uart.connect", return_value=gw):
+        ezsp = make_ezsp(version=4)
+
+        with patch.object(ezsp, "_startup_reset", side_effect=OSError("Uh oh")):
+            with pytest.raises(OSError, match="Uh oh"):
+                await ezsp.connect()
+
+    assert len(gw.disconnect.mock_calls) == 1
+    assert ezsp._gw is None
+
+
 async def test_command_after_transport_closed(ezsp_f):
     """Commands fail immediately once the transport closed, instead of timing out."""
     ezsp_f._protocol = MagicMock()
