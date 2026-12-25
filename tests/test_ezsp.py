@@ -1080,6 +1080,35 @@ async def test_config_initialize_husbzb1():
     assert ezsp.setConfigurationValue.mock_calls == expected_calls
 
 
+@pytest.mark.parametrize(
+    "config, current, expected",
+    [
+        ({}, 4, [12]),
+        # A larger table of the firmware is kept
+        ({}, 127, []),
+        # A configured size is always used
+        ({"CONFIG_KEY_TABLE_SIZE": 20}, 127, [20]),
+        ({"CONFIG_KEY_TABLE_SIZE": None}, 4, []),
+    ],
+)
+async def test_config_key_table_size_v7(config, current, expected):
+    """Test the key table of EZSPv7 is only enlarged by default."""
+
+    ezsp = await make_connected_ezsp(version=7)
+    ezsp.getConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS, current))
+    ezsp.setConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS,))
+    ezsp.getValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS, b"\xFF"))
+    ezsp.setValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS,))
+
+    await ezsp.write_config(config)
+
+    assert [
+        c.kwargs["value"]
+        for c in ezsp.setConfigurationValue.mock_calls
+        if c.kwargs["configId"] == t.EzspConfigId.CONFIG_KEY_TABLE_SIZE
+    ] == expected
+
+
 @pytest.mark.parametrize("version", EZSP._BY_VERSION)
 async def test_config_initialize(version: int, caplog):
     """Test config initialization for all protocol versions."""
