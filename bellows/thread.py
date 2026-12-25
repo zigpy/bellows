@@ -13,6 +13,8 @@ class EventLoopThread:
     def __init__(self):
         self.loop = None
         self.thread_complete = None
+        # Set by `force_stop()`, which has no loop to stop while the thread is starting
+        self.stopping = False
 
     def run_coroutine_threadsafe(self, coroutine):
         current_loop = asyncio.get_event_loop()
@@ -25,7 +27,10 @@ class EventLoopThread:
 
         try:
             self.loop.run_until_complete(init_task)
-            self.loop.run_forever()
+
+            # `self.loop` was set before this check, so a later `force_stop()` finds it
+            if not self.stopping:
+                self.loop.run_forever()
         finally:
             # Publish `None` before closing: `self.loop` then never names a closed loop, and
             # this thread no longer writes `self.loop` after a concurrent `start()` may have
@@ -42,6 +47,8 @@ class EventLoopThread:
 
         thread_started_future = current_loop.create_future()
 
+        self.stopping = False
+
         async def init_task():
             current_loop.call_soon_threadsafe(thread_started_future.set_result, None)
 
@@ -57,13 +64,14 @@ class EventLoopThread:
             # Shielded because the thread comes up even if nobody waits for it anymore
             await asyncio.shield(thread_started_future)
         except asyncio.CancelledError:
-            # There is no loop to stop until then
-            thread_started_future.add_done_callback(lambda _: self.force_stop())
+            self.force_stop()
             raise
 
         return thread_complete
 
     def force_stop(self):
+        self.stopping = True
+
         loop = self.loop
         if loop is None or loop.is_closed():
             return

@@ -171,18 +171,45 @@ async def connect(config, api, use_thread=True):
         api = ThreadsafeProxy(api, asyncio.get_event_loop())
         thread = EventLoopThread()
         await thread.start()
+
+        attempt = None
+
+        async def run_attempt():
+            nonlocal attempt
+            attempt = asyncio.current_task()
+            return await _connect(config, api, thread)
+
+        async def abandon_attempt():
+            # The cancelled attempt still needs its loop to close the port
+            if attempt is not None:
+                await asyncio.wait([attempt])
+
+            if attempt is None or attempt.cancelled() or attempt.exception():
+                thread.force_stop()
+            else:
+                # It finished before it could be cancelled. Closing the connection
+                # stops the thread.
+                gateway, _ = attempt.result()
+                gateway.close()
+
         try:
-            protocol, _ = await thread.run_coroutine_threadsafe(
-                _connect(config, api, thread)
-            )
+            protocol, _ = await thread.run_coroutine_threadsafe(run_attempt())
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
-                thread.force_stop()
+                # The loop is already gone if the connection was lost in the meantime
+                if (loop := thread.loop) is not None:
+                    abandoning = abandon_attempt()
+                    try:
+                        asyncio.run_coroutine_threadsafe(abandoning, loop)
+                    except RuntimeError:
+                        abandoning.close()
                 raise
 
-            # Not our caller: the worker stopped itself, cancelling `_connect()`,
-            # because the connection was lost before it returned
+            # Not our caller: the worker is stopping, which cancelled `_connect()`,
+            # because the connection was lost before it returned. Should anything else
+            # have cancelled it, the thread has to stop as well.
+            thread.force_stop()
             raise ConnectionResetError("Connection was lost while connecting") from None
         except Exception:
             thread.force_stop()

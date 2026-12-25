@@ -172,9 +172,8 @@ async def test_disconnect_cancelled_by_caller_still_closes_port():
         # Never leave a stuck worker behind, even when this fails: it would hang the
         # interpreter at exit
         worker_busy.set()
-        if not gw._obj_loop.is_closed():
-            gw._obj_loop.call_soon_threadsafe(gw._obj.close)
         server.close()
+        gw.close()
 
 
 async def test_disconnect_cancelled_by_worker_teardown(ezsp_f):
