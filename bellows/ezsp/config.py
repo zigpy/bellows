@@ -114,12 +114,21 @@ DEFAULT_CONFIG_NEW = [
     ),
 ] + DEFAULT_CONFIG_COMMON
 
+# Replaces the smaller size in the common config
+DEFAULT_CONFIG_V7 = DEFAULT_CONFIG_NEW + [
+    RuntimeConfig(
+        config_id=t.EzspConfigId.CONFIG_KEY_TABLE_SIZE,
+        value=12,
+        minimum=True,
+    ),
+]
+
 
 DEFAULT_CONFIG = {
     4: DEFAULT_CONFIG_LEGACY,
     5: DEFAULT_CONFIG_LEGACY,
     6: DEFAULT_CONFIG_LEGACY,
-    7: DEFAULT_CONFIG_NEW,
+    7: DEFAULT_CONFIG_V7,
     8: DEFAULT_CONFIG_NEW,
     9: DEFAULT_CONFIG_NEW,
     10: DEFAULT_CONFIG_NEW,
