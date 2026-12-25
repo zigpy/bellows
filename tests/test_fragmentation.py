@@ -1,4 +1,5 @@
-from unittest.mock import MagicMock
+import asyncio
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -218,17 +219,23 @@ async def test_cleanup_partial(caplog):
 async def test_every_fragment_restarts_timeout() -> None:
     """Only the timer of the last fragment keeps running."""
     fm = FragmentManager()
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
     timers = []
 
+    def record_timer(*args) -> asyncio.TimerHandle:
+        timers.append(call_later(*args))
+        return timers[-1]
+
     def receive(index: int) -> tuple[bool, bytes | None, int, int]:
-        rsp = fm.handle_incoming_fragment(0x1234, 0x01, 0x0104, 0x0006, 3, index, b"x")
-        timers.extend(fm._cleanup_timers.values())
-        return rsp
+        return fm.handle_incoming_fragment(0x1234, 0x01, 0x0104, 0x0006, 3, index, b"x")
 
-    receive(0)
-    receive(1)
-    assert [timer.cancelled() for timer in timers] == [True, False]
+    with patch.object(loop, "call_later", record_timer):
+        receive(0)
+        receive(1)
+        assert [timer.cancelled() for timer in timers] == [True, False]
 
-    assert receive(2) == (True, b"xxx", 3, 2)
+        assert receive(2) == (True, b"xxx", 3, 2)
+
     assert all(timer.cancelled() for timer in timers)
     assert not fm._cleanup_timers
