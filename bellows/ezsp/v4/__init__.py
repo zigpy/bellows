@@ -49,10 +49,21 @@ class EZSPv4(protocol.ProtocolHandler):
     async def clear_transient_link_keys(self) -> None:
         pass
 
+    async def _get_child_table_size(self) -> int:
+        (status, max_children) = await self.getConfigurationValue(
+            configId=t.EzspConfigId.CONFIG_MAX_END_DEVICE_CHILDREN
+        )
+
+        if t.sl_Status.from_ember_status(status) != t.sl_Status.OK:
+            # The index is a single byte
+            return 256
+
+        return max_children
+
     async def read_child_data(
         self,
     ) -> AsyncGenerator[tuple[t.NWK, t.EUI64, t.EmberNodeType]]:
-        for idx in range(0, 255 + 1):
+        for idx in range(await self._get_child_table_size()):
             (status, nwk, eui64, node_type) = await self.getChildData(index=idx)
             status = t.sl_Status.from_ember_status(status)
 
