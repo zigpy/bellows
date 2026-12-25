@@ -1173,7 +1173,7 @@ async def test_cfg_initialize_skip():
 
 
 async def test_config_tables_not_shrunk():
-    """Table sizes compiled into the firmware are only ever increased."""
+    """The defaults do not shrink tables compiled into the firmware."""
 
     ezsp = await make_connected_ezsp(version=4)
 

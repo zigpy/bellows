@@ -1410,11 +1410,8 @@ async def test_send_packet_unicast_confirmation_timeout(
     app, monkeypatch, packet, extended_timeout
 ):
     """Packets to sleepy devices wait longer for the confirmation."""
-    # The first one expires immediately, the second one never does
+    # The other timeout is long enough to receive the confirmation
     monkeypatch.setattr(bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS", 0)
-    monkeypatch.setattr(
-        bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_BATTERY", None
-    )
 
     with contextlib.nullcontext() if extended_timeout else pytest.raises(TimeoutError):
         await _test_send_packet_unicast(
@@ -2781,6 +2778,14 @@ async def test_write_network_info(
     assert security.preconfiguredKey == t.KeyData(b"thehashedlinkkey")
     assert security.networkKey == zigpy_backup.network_info.network_key.key
     assert security.networkKeySequenceNumber == 1
+
+    # These tell the NCP that the keys are set and how to use them
+    for flag in (
+        t.EmberInitialSecurityBitmask.HAVE_PRECONFIGURED_KEY,
+        t.EmberInitialSecurityBitmask.TRUST_CENTER_USES_HASHED_LINK_KEY,
+        t.EmberInitialSecurityBitmask.HAVE_NETWORK_KEY,
+    ):
+        assert flag in security.bitmask
 
     assert app._ezsp._protocol.formNetwork.mock_calls == [
         call(
