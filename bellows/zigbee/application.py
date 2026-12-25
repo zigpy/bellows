@@ -224,7 +224,7 @@ class ControllerApplication(zigpy.application.ControllerApplication):
 
             self._created_device_endpoints.clear()
             await self.register_endpoints()
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             if self._ezsp is not None:
                 try:
                     await self._ezsp.disconnect()

@@ -2428,15 +2428,20 @@ async def test_energy_scanning_partial(app):
     assert results == {c: map_rssi_to_energy(c) for c in [11, 13, 14, 15, 20, 25, 26]}
 
 
-async def test_connect_failure(app: ControllerApplication) -> None:
+@pytest.mark.parametrize("step", ["connect", "write_config"])
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_connect_failure(
+    app: ControllerApplication, error: type[BaseException], step: str
+) -> None:
     """Test that a failure to connect propagates."""
     ezsp = app._ezsp
-    app._ezsp.write_config = AsyncMock(side_effect=OSError())
+    app._ezsp.write_config = AsyncMock()
     app._ezsp.connect = AsyncMock()
+    getattr(app._ezsp, step).side_effect = error()
     app._ezsp = None
 
     with patch("bellows.ezsp.EZSP", return_value=ezsp):
-        with pytest.raises(OSError):
+        with pytest.raises(error):
             await app.connect()
 
     assert app._ezsp is None
