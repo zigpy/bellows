@@ -937,6 +937,30 @@ async def test_permit_window_shutdown_cancelled(app):
     assert ezsp_mock.disconnect.await_count == 1
 
 
+@patch("bellows.zigbee.application.JOIN_WINDOW_CLOSE_TIMEOUT_S", 0.01)
+async def test_permit_window_disconnect_timeout(app):
+    """An NCP that does not respond can't keep the connection open."""
+    ezsp_mock = app._ezsp
+
+    with patch("zigpy.application.ControllerApplication.permit"):
+        await app.permit(60)
+
+    window = app._join_window
+    response = asyncio.Event()
+    ezsp_mock._protocol.clearTransientLinkKeys.side_effect = response.wait
+
+    async with asyncio.timeout(1):
+        await app.disconnect()
+
+    assert not window.task.done()
+    assert ezsp_mock.disconnect.await_count == 1
+    assert app._ezsp is None
+
+    # Let the task of the join window finish
+    response.set()
+    await asyncio.wait([window.task])
+
+
 async def test_permit_extend_failure(app):
     proto = app._ezsp._protocol
 
