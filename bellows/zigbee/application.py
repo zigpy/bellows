@@ -684,7 +684,10 @@ class ControllerApplication(zigpy.application.ControllerApplication):
                         await self._close_join_window()
             finally:
                 await ezsp.disconnect()
-                self._ezsp = None
+
+                # Another call may have disconnected already, keep a newer connection
+                if self._ezsp is ezsp:
+                    self._ezsp = None
 
     async def force_remove(self, dev):
         # This should probably be delivered to the parent device instead

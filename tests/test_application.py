@@ -907,9 +907,16 @@ async def test_permit_window_disconnect_twice(app):
 
     ezsp_mock._protocol.clearTransientLinkKeys.side_effect = clear_transient_link_keys
 
-    await asyncio.gather(app.disconnect(), app.disconnect())
-
+    disconnect_task = asyncio.create_task(app.disconnect())
+    await asyncio.sleep(0)
+    await app.disconnect()
     assert app._ezsp is None
+
+    # The first call must not drop a connection made in the meantime
+    app._ezsp = sentinel.new_ezsp
+    assert not disconnect_task.done()
+    await disconnect_task
+    assert app._ezsp is sentinel.new_ezsp
 
 
 async def test_permit_window_shutdown_cancelled(app):
