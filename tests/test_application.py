@@ -858,6 +858,85 @@ async def test_permit_extend(app):
     assert proto.setPolicy.mock_calls == [POLICY_OPEN, POLICY_CLOSED]
 
 
+async def test_permit_window_shutdown(app):
+    """The join window is closed before the NCP is disconnected."""
+    ezsp_mock = app._ezsp
+    proto = ezsp_mock._protocol
+
+    with patch("zigpy.application.ControllerApplication.permit"):
+        await app.permit(60)
+
+    # Let the task of the join window start
+    await asyncio.sleep(0)
+
+    window = app._join_window
+    window_closed = None
+
+    async def disconnect():
+        # `shutdown` does not raise exceptions of `disconnect`
+        nonlocal window_closed
+        window_closed = window.task.done() and proto.setPolicy.mock_calls == [
+            POLICY_OPEN,
+            POLICY_CLOSED,
+        ]
+
+    # The cleanup takes a few round trips
+    async def clear_transient_link_keys():
+        await asyncio.sleep(0.01)
+
+    proto.clearTransientLinkKeys.side_effect = clear_transient_link_keys
+    ezsp_mock.disconnect = AsyncMock(side_effect=disconnect)
+
+    await app.shutdown()
+
+    assert ezsp_mock.disconnect.await_count == 1
+    assert window_closed
+    assert window.timer.cancelled()
+    assert app._join_window is None
+
+
+async def test_permit_window_disconnect_twice(app):
+    """The NCP can be disconnected again while the join window is being closed."""
+    ezsp_mock = app._ezsp
+
+    with patch("zigpy.application.ControllerApplication.permit"):
+        await app.permit(60)
+
+    async def clear_transient_link_keys():
+        await asyncio.sleep(0.01)
+
+    ezsp_mock._protocol.clearTransientLinkKeys.side_effect = clear_transient_link_keys
+
+    await asyncio.gather(app.disconnect(), app.disconnect())
+
+    assert app._ezsp is None
+
+
+async def test_permit_window_shutdown_cancelled(app):
+    """The NCP is disconnected even if the wait for the join window is cancelled."""
+    ezsp_mock = app._ezsp
+
+    with patch("zigpy.application.ControllerApplication.permit"):
+        await app.permit(60)
+
+    # The NCP does not respond in time
+    async def clear_transient_link_keys():
+        await asyncio.sleep(0.1)
+
+    ezsp_mock._protocol.clearTransientLinkKeys.side_effect = clear_transient_link_keys
+
+    disconnect_task = asyncio.create_task(app.disconnect())
+    await asyncio.sleep(0.01)
+    disconnected_early = ezsp_mock.disconnect.await_count > 0
+
+    disconnect_task.cancel()
+    await asyncio.wait([disconnect_task])
+
+    assert not disconnected_early
+    assert disconnect_task.cancelled()
+    assert ezsp_mock.disconnect.await_count == 1
+
+
 async def test_permit_extend_failure(app):
     proto = app._ezsp._protocol
 
