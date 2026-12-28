@@ -95,9 +95,14 @@ class Multicast:
             LOGGER.error("No more available slots MulticastId subscription")
             return t.sl_Status.INVALID_INDEX
 
-        status, entry = await self._set_multicast_entry(
-            idx=idx, group_id=group_id, endpoint_id=endpoint_id
-        )
+        try:
+            status, entry = await self._set_multicast_entry(
+                idx=idx, group_id=group_id, endpoint_id=endpoint_id
+            )
+        except BaseException:
+            # Without a response, the entry can be written again
+            self._available.add(idx)
+            raise
 
         if status is t.sl_Status.OK:
             self._multicast[entry.multicastId, entry.endpoint] = (entry, idx)

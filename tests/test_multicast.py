@@ -139,6 +139,18 @@ async def test_subscribe_fail(multicast):
     assert len(multicast._available) == 1
 
 
+async def test_subscribe_no_response(multicast):
+    multicast._available.add(1)
+    multicast._ezsp.setMulticastTableEntry = AsyncMock(side_effect=TimeoutError())
+
+    with pytest.raises(TimeoutError):
+        await multicast.subscribe(0x0200)
+
+    # The table entry can still be used
+    assert multicast._multicast == {}
+    assert multicast._available == {1}
+
+
 async def test_subscribe_no_avail(multicast):
     grp_id = 0x0200
 
