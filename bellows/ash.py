@@ -132,6 +132,7 @@ class NotAcked(AshException):
 
 class NcpFailure(AshException):
     def __init__(self, code: t.NcpResetCode) -> None:
+        super().__init__(code)
         self.code = code
 
     def __repr__(self) -> str:
@@ -685,7 +686,9 @@ class AshProtocol(asyncio.Protocol):
                             "NCP is in a failed state, not sending: %r", frame
                         )
                         raise NcpFailure(
-                            t.NcpResetCode.ERROR_EXCEEDED_MAXIMUM_ACK_TIMEOUT_COUNT
+                            self._ncp_reset_code
+                            if self._ncp_reset_code is not None
+                            else t.NcpResetCode.ERROR_EXCEEDED_MAXIMUM_ACK_TIMEOUT_COUNT
                         )
 
                     if frm_num is None:

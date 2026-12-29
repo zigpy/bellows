@@ -940,3 +940,35 @@ def test_ncp_failure_comparison() -> None:
     assert exc1 == exc1
     assert exc1 != exc2
     assert exc2 != t.NcpResetCode.RESET_POWER_ON
+
+
+def test_ncp_failure_str() -> None:
+    exc1 = ash.NcpFailure(code=t.NcpResetCode.ERROR_EXCEEDED_MAXIMUM_ACK_TIMEOUT_COUNT)
+    exc2 = ash.NcpFailure(code=t.NcpResetCode.RESET_POWER_ON)
+
+    assert str(exc1) == "NcpResetCode.ERROR_EXCEEDED_MAXIMUM_ACK_TIMEOUT_COUNT"
+    assert str(exc2) == "NcpResetCode.RESET_POWER_ON"
+
+
+@pytest.mark.parametrize(
+    "reset_code",
+    [
+        t.NcpResetCode.RESET_ASSERT,
+        t.NcpResetCode.RESET_WATCHDOG,
+        t.NcpResetCode.ERROR_EXCEEDED_MAXIMUM_ACK_TIMEOUT_COUNT,
+    ],
+)
+async def test_failed_state_preserves_reset_code(reset_code: t.NcpResetCode) -> None:
+    ezsp = MagicMock()
+    protocol = ash.AshProtocol(ezsp)
+    protocol.connection_made(MagicMock(is_closing=MagicMock(return_value=False)))
+
+    protocol.error_frame_received(ash.ErrorFrame(version=2, reset_code=reset_code))
+    assert protocol._ncp_state is ash.NcpState.FAILED
+    assert protocol._ncp_reset_code is reset_code
+
+    with pytest.raises(ash.NcpFailure) as exc_info:
+        await protocol.send_data(b"hello")
+
+    assert exc_info.value.code is reset_code
+    assert str(exc_info.value) == str(reset_code)
