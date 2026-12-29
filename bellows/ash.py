@@ -16,12 +16,17 @@ import typing
 
 from zigpy.types import BaseDataclassMixin
 
+from bellows.exception import PayloadTooLongError
 import bellows.types as t
 from bellows.zigbee.util import run_length_debug
 
 _LOGGER = logging.getLogger(__name__)
 
 MAX_BUFFER_SIZE = 1024
+
+# Longest DATA frame payload any NCP accepts, `ASH_MAX_DATA_FIELD_LEN` in the SDK.
+# EmberZNet 7.4.0 to 7.4.3 and 8.0 accept at most 202 bytes.
+MAX_DATA_FIELD_LENGTH = 220
 
 
 class Reserved(enum.IntEnum):
@@ -758,6 +763,13 @@ class AshProtocol(asyncio.Protocol):
                     self._pending_data_frames.pop(frm_num)
 
     async def send_data(self, data: bytes) -> None:
+        # The NCP rejects a longer frame every time it is sent. Retrying it would put the
+        # whole connection into a failed state, so it has to fail before it is sent.
+        if len(data) > MAX_DATA_FIELD_LENGTH:
+            raise PayloadTooLongError(
+                f"Frame payload is too long: {len(data)} > {MAX_DATA_FIELD_LENGTH} bytes"
+            )
+
         # Sending data is a critical operation and cannot really be cancelled
         await asyncio.shield(
             create_eager_task(

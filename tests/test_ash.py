@@ -11,6 +11,7 @@ import weakref
 import pytest
 
 from bellows import ash
+from bellows.exception import PayloadTooLongError
 import bellows.types as t
 
 
@@ -629,6 +630,34 @@ async def test_ash_end_to_end(transport_cls: type[FakeTransport]) -> None:
     ):
         with pytest.raises(ash.NotAcked):
             await host.send_data(b"ncp NAKing until failure")
+
+
+@pytest.mark.parametrize("length", [221, 256, 257])
+async def test_send_data_too_long(length: int) -> None:
+    """A frame the NCP can never accept fails alone, without breaking the connection."""
+    host = ash.AshProtocol(MagicMock())
+    ncp_ezsp = MagicMock()
+    ncp = AshNcpProtocol(ncp_ezsp)
+
+    host.connection_made(FakeTransport(ncp))
+    ncp.connection_made(FakeTransport(host))
+
+    await host.send_data(b"before")
+
+    with pytest.raises(PayloadTooLongError):
+        await host.send_data(bytes(length))
+
+    # The rejected frame did not use up a sequence number
+    longest = bytes(220)
+    await host.send_data(longest)
+    await host.send_data(b"after")
+
+    assert ncp_ezsp.data_received.mock_calls == [
+        call(b"before"),
+        call(longest),
+        call(b"after"),
+    ]
+    assert host._ncp_state is ash.NcpState.CONNECTED
 
 
 async def test_rstack_cancels_pending_frames() -> None:
