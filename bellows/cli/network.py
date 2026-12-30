@@ -27,7 +27,9 @@ async def join(ctx, channels, pan_id, extended_pan_id):
         if frame_name == "stackStatusHandler":
             fut.set_result(response)
 
-    s = await util.setup(ctx.obj["device"], ctx.obj["baudrate"])
+    s = await util.setup(
+        ctx.obj["device"], ctx.obj["baudrate"], ctx.obj["flow_control"]
+    )
 
     channel = None
 
@@ -113,7 +115,9 @@ async def join(ctx, channels, pan_id, extended_pan_id):
 @util.background
 async def leave(ctx):
     """Leave the ZigBee network"""
-    s = await util.setup(ctx.obj["device"], ctx.obj["baudrate"])
+    s = await util.setup(
+        ctx.obj["device"], ctx.obj["baudrate"], ctx.obj["flow_control"]
+    )
     v = await util.network_init(s)
     if v[0] == t.EmberStatus.NOT_JOINED:
         click.echo("Not joined, not leaving")
