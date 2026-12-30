@@ -60,13 +60,18 @@ Currently implemented features are:
 
  * EZSP UART Gateway Protocol
  * EZSP application protocol
- * CLI wrapping basic ZigBee network operations (eg, scanning and forming a
-   network)
+ * A CLI for working with an EZSP radio directly (see below)
  * ZDO functionality (with CLI)
  * ZCL functionality (with CLI)
  * An application framework with device state persistence
 
-An example use of the CLI:
+### Command-line interface
+
+For network tasks, use [zigpy-cli](https://github.com/zigpy/zigpy-cli) instead of the `bellows` command. zigpy-cli supports all of zigpy's radio types, and its commands include network backup and restore, reading network information, forming a network, energy and network scans, permitting joins, changing the channel and packet capture.
+
+The `bellows` command talks to an EZSP radio directly. It keeps EZSP-specific commands, such as reading and writing NCP configuration values (`bellows config`) and the mfglib test transmissions (`bellows tone`, `bellows stream`), and the device, ZDO and ZCL commands shown below. Its `backup`, `restore`, `scan` and `dump` commands only point to zigpy-cli now.
+
+An example use of the `bellows` command:
 
 ```
 $ export EZSP_DEVICE=/dev/ttyUSB1
@@ -88,6 +93,11 @@ $ bellows zdo 00:0d:6f:00:05:7d:2d:34 get_endpoint 1
 $ bellows zcl 00:0d:6f:00:05:7d:2d:34 1 1026 read_attribute 0
 0=1806
 ```
+
+#### Network backup and restore
+
+Use zigpy-cli's [network backup](https://github.com/zigpy/zigpy-cli#network-backup) and [network restore](https://github.com/zigpy/zigpy-cli#network-restore) commands. Restoring a backup onto a different adapter also writes the backup's IEEE address to the new adapter. Firmware that cannot rewrite that address can write it only once, so bellows then refuses the restore unless the backup was made with zigpy-cli's `backup --i-understand-i-can-update-eui64-only-once-and-i-still-want-to-do-it` option. If the address was already written once, or the firmware cannot write it at all, bellows refuses the restore even with that option: the adapter then needs firmware that can rewrite the address.
+
 ## Configuration
 
 #### Port configuration for USB, UART/Serial and GPIO adapters
@@ -106,24 +116,6 @@ $ bellows zcl 00:0d:6f:00:05:7d:2d:34 1 1026 read_attribute 0
 
 #### Port configuration for network adapters via socket
 - To configure the use of a remote Ethernet or WiFi based network connected bridge/proxy Zigbee adapter, like exammple Sonoff ZBBridge or ZiGate WiFi Gateway, enter `socket://<adapter-IP>:<port>` and use 115200 baud rate as the port speed.
-
-### NVRAM Backup and restore
-
-Warning! Please note that this is a highly experimental feature! Theoretically this allows backing up and restoring NCP state between the hardware version.
-
-NVRAM backup can be performed to migrate between different radio hardware as long as they **based on the same chip**. Anything else will not work. If this is done between different hardwares, the EUI64 is going to be different on the new hardware meaning the binding tables on all the devices are going to be wrong.
-
-```console
-To export TC config, see bellows backup --help usually it is just bellows backup > your-backup-file.txt. 
-The backup contains your network key, so you probably should keep that file secure.
-To import, see bellows restore --backup-file your-backup-file.txt
-```
-
-Note! The restoration does not restore NCP children and relies on children just to find a new parent. You either have to reconfigure all the devices (recommended so the bindings are updated) or alternatively you could override the EUI64 on the new hardware, essentially producing a clone. Be very careful if you decide to go with the latter route. You can change the EUI64 only once and once you set it it is impossible to change it without a specialized hardware (SWD programmer).
-
-Tested migrations:
-
- - To-Do
 
 ## Testing new releases
 

@@ -1,12 +1,15 @@
 import asyncio
 import signal
 import threading
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from click.testing import CliRunner
 import pytest
 import zigpy.appdb
+import zigpy.device
 import zigpy.endpoint
+import zigpy.types as zigpy_t
+import zigpy.zdo.types as zdo_t
 
 import bellows.cli
 from bellows.cli import util
@@ -288,3 +291,48 @@ def test_setup_disconnects_on_interrupt_during_connect(
 
     assert not isinstance(result.exception, AssertionError), result.output
     assert ezsp.disconnect.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "zdo_command"),
+    [("bind", zdo_t.ZDOCmd.Bind_req), ("unbind", zdo_t.ZDOCmd.Unbind_req)],
+)
+def test_zdo_bind_unbind(no_current_event_loop, tmp_path, command, zdo_command):
+    """`zdo bind` and `zdo unbind` send their request for the given cluster."""
+    database = tmp_path / "app.db"
+    database.touch()
+
+    app = MagicMock()
+    app.shutdown = AsyncMock()
+    app.get_dst_address.return_value = zdo_t.MultiAddress(
+        addrmode=3, ieee=zigpy_t.EUI64.convert("11:22:33:44:55:66:77:88"), endpoint=1
+    )
+
+    ieee = zigpy_t.EUI64.convert("00:0d:6f:00:05:7d:2d:34")
+    device = zigpy.device.Device(app, ieee, 0x1234)
+    device.add_endpoint(1).add_input_cluster(6)
+    app.devices = {ieee: device}
+
+    with (
+        patch("bellows.cli.util.setup_application", AsyncMock(return_value=app)),
+        patch.object(
+            device, "request", AsyncMock(return_value=[zdo_t.Status.SUCCESS])
+        ) as request,
+    ):
+        result = CliRunner().invoke(
+            main,
+            ["-d", "/dev/null", "zdo", "-D", str(database), str(ieee)]
+            + [command, "1", "6"],
+            catch_exceptions=False,
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Status.SUCCESS" in result.output
+
+    assert len(request.mock_calls) == 1
+    assert request.mock_calls[0].kwargs["cluster"] == zdo_command
+    # TSN, then the source IEEE, endpoint and cluster of the binding
+    assert (
+        request.mock_calls[0].kwargs["data"][1:12]
+        == ieee.serialize() + b"\x01" + b"\x06\x00"
+    )

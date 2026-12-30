@@ -13,6 +13,12 @@ from . import opts
 @opts.flow_control
 @click.pass_context
 def main(ctx, device, baudrate, flow_control):
+    """Talk to an EZSP (Silicon Labs EmberZNet) Zigbee radio.
+
+    For network tasks, such as backup and restore, network information, forming a
+    network, scans and packet capture, use zigpy-cli instead:
+    https://github.com/zigpy/zigpy-cli
+    """
     ctx.obj = {
         "device": device,
         "baudrate": baudrate,
