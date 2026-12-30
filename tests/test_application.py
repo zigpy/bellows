@@ -2490,20 +2490,137 @@ async def test_energy_scanning_partial(app):
     assert results == {c: map_rssi_to_energy(c) for c in [11, 13, 14, 15, 20, 25, 26]}
 
 
-async def test_connect_failure(app: ControllerApplication) -> None:
+@pytest.mark.parametrize("step", ["connect", "write_config"])
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_connect_failure(
+    app: ControllerApplication, error: type[BaseException], step: str
+) -> None:
     """Test that a failure to connect propagates."""
     ezsp = app._ezsp
-    app._ezsp.write_config = AsyncMock(side_effect=OSError())
+    app._ezsp.write_config = AsyncMock()
     app._ezsp.connect = AsyncMock()
+    getattr(app._ezsp, step).side_effect = error()
     app._ezsp = None
 
     with patch("bellows.ezsp.EZSP", return_value=ezsp):
-        with pytest.raises(OSError):
+        with pytest.raises(error):
             await app.connect()
 
     assert app._ezsp is None
 
     assert len(ezsp.disconnect.mock_calls) == 1
+
+
+async def test_connect_failure_disconnect_failure(
+    app: ControllerApplication, caplog
+) -> None:
+    """Test that a failing disconnect after a connection failure doesn't mask it."""
+    ezsp = app._ezsp
+    app._ezsp.write_config = AsyncMock(side_effect=OSError("Connection failed"))
+    app._ezsp.connect = AsyncMock()
+    app._ezsp.disconnect = AsyncMock(side_effect=RuntimeError("Uh oh"))
+    app._ezsp = None
+
+    with patch("bellows.ezsp.EZSP", return_value=ezsp):
+        with pytest.raises(OSError, match="Connection failed"):
+            await app.connect()
+
+    assert app._ezsp is None
+    assert "Failed to disconnect after a connection failure" in caplog.text
+
+
+async def test_disconnect_failure(app: ControllerApplication) -> None:
+    """Test that EZSP is dropped even when disconnecting fails."""
+    app._ezsp.disconnect = AsyncMock(side_effect=RuntimeError("Uh oh"))
+
+    with pytest.raises(RuntimeError):
+        await app.disconnect()
+
+    assert app._ezsp is None
+
+
+@pytest.mark.parametrize("cancelled_connect", [False, True])
+async def test_reconnect_while_still_closing(cancelled_connect: bool) -> None:
+    """Test that cleaning up an old connection leaves a newer one alone."""
+    app = ControllerApplication(APP_CONFIG)
+    app.connection_lost = MagicMock()
+    app.register_endpoints = AsyncMock()
+
+    spec = bellows.ezsp.EZSP(APP_CONFIG[config.CONF_DEVICE])
+    old, new = (MagicMock(spec_set=spec) for _ in range(2))
+    closing = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def disconnect():
+        closing.set()
+        await closed.wait()
+
+    old.disconnect.side_effect = disconnect
+
+    with patch("bellows.ezsp.EZSP", side_effect=[old, new]):
+        if cancelled_connect:
+            old.connect.side_effect = asyncio.CancelledError()
+            tasks = [asyncio.create_task(app.connect())]
+        else:
+            await app.connect()
+            tasks = [asyncio.create_task(app.disconnect()) for _ in range(2)]
+
+        async with asyncio.timeout(1):
+            await closing.wait()
+
+        await app.connect()
+        closed.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert app._ezsp is new
+    assert len(old.detach_application.mock_calls) == len(tasks)
+    assert new.disconnect.mock_calls == []
+    assert new.detach_application.mock_calls == []
+
+
+@pytest.mark.parametrize("step", ["open", "startup", "disconnect"])
+async def test_cancelled_gateway_loss_not_reported(step: str) -> None:
+    """Test that a gateway still closing after a cancellation is not reported.
+
+    We may have connected again by the time it reports that its connection was lost.
+    """
+    app = ControllerApplication(APP_CONFIG)
+    app.connection_lost = MagicMock()
+    blocked = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        blocked.set()
+        await asyncio.get_running_loop().create_future()
+
+    with patch("bellows.uart.connect") as uart_connect:
+        if step == "open":
+            uart_connect.side_effect = block
+            task = asyncio.create_task(app.connect())
+        elif step == "startup":
+            uart_connect.return_value.reset = AsyncMock(side_effect=block)
+            task = asyncio.create_task(app.connect())
+        else:
+            app._ezsp = bellows.ezsp.EZSP(APP_CONFIG[config.CONF_DEVICE], app)
+
+            with patch.object(app._ezsp, "startup_reset"):
+                await app._ezsp.connect()
+
+            uart_connect.return_value.disconnect = AsyncMock(side_effect=block)
+            task = asyncio.create_task(app.disconnect())
+
+        async with asyncio.timeout(1):
+            await blocked.wait()
+
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert app._ezsp is None
+
+    listener = uart_connect.mock_calls[0].args[1]
+    listener.connection_lost(None)
+    assert app.connection_lost.mock_calls == []
 
 
 async def test_repair_tclk_partner_ieee(

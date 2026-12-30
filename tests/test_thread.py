@@ -60,6 +60,39 @@ async def test_thread_clears_loop_before_closing(monkeypatch):
     [t.join(1) for t in threading.enumerate() if "bellows" in t.name]
 
 
+async def test_thread_start_cancelled(monkeypatch):
+    """Cancelling `start()` stops the thread, even when it has yet to create its loop."""
+    thread = EventLoopThread()
+    real_new_event_loop = asyncio.new_event_loop
+    create_loop = threading.Event()
+
+    def new_event_loop():
+        create_loop.wait(5)
+        return real_new_event_loop()
+
+    monkeypatch.setattr(asyncio, "new_event_loop", new_event_loop)
+
+    start_task = asyncio.ensure_future(thread.start())
+    await asyncio.sleep(0)
+    start_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    assert thread.loop is None
+    create_loop.set()
+
+    try:
+        async with asyncio_timeout(1):
+            await asyncio.shield(thread.thread_complete)
+    finally:
+        # Never leave a stuck worker behind, even when this fails: it would hang the
+        # interpreter at exit
+        thread.force_stop()
+
+    assert thread.loop is None
+
+
 class ExceptionCollector:
     def __init__(self):
         self.exceptions = []

@@ -14,7 +14,7 @@ from zigpy.datastructures import PriorityDynamicBoundedSemaphore
 import zigpy.state
 
 from bellows.config import CONF_EZSP_POLICIES
-from bellows.exception import InvalidCommandError
+from bellows.exception import EzspError, InvalidCommandError
 from bellows.ezsp.fragmentation import FragmentManager
 import bellows.types as t
 
@@ -37,6 +37,7 @@ class ProtocolHandler(abc.ABC):
         self._handle_callback = cb_handler
         self._awaiting = {}
         self._gw = gateway
+        self._connection_lost = False
         self._seq = 0
         self.COMMANDS_BY_ID = {
             cmd_id: (name, tx_schema, rx_schema)
@@ -53,6 +54,15 @@ class ProtocolHandler(abc.ABC):
         self._address_table_cursor: int = 0
         self._fragment_manager = FragmentManager()
         self._fragment_ack_tasks: set[asyncio.Task] = set()
+
+    def connection_lost(self) -> None:
+        """The gateway's transport closed: nothing can be sent through it anymore."""
+        self._connection_lost = True
+
+    def _check_connection(self, name: str) -> None:
+        if self._connection_lost:
+            LOGGER.debug("Couldn't send command %s. Connection was lost", name)
+            raise EzspError("Connection was lost")
 
     def _ezsp_frame(self, name: str, *args: Any, **kwargs: Any) -> bytes:
         """Serialize the named frame and data."""
@@ -90,6 +100,10 @@ class ProtocolHandler(abc.ABC):
 
     async def command(self, name, *args, **kwargs) -> Any:
         """Serialize command and send it."""
+        # Fail before waiting for a turn: the command ahead of us may still be waiting for
+        # a response that will never come
+        self._check_connection(name)
+
         delayed = False
         send_time = None
 
@@ -105,6 +119,9 @@ class ProtocolHandler(abc.ABC):
             )
 
         async with self._send_semaphore(priority=self._get_command_priority(name)):
+            # The connection may have been lost while waiting for our turn
+            self._check_connection(name)
+
             if delayed:
                 LOGGER.debug(
                     "Sending command  %s: %s %s after %0.2fs delay",
