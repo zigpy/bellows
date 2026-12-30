@@ -282,13 +282,18 @@ async def test_thread_run_coroutine_threadsafe_loop_closed_mid_dispatch():
     """The coroutine is closed when the loop closes between snapshot and dispatch."""
     thread = EventLoopThread()
     thread.loop = asyncio.new_event_loop()
-    thread.loop.close()
+    try:
+        thread.loop.call_soon_threadsafe = mock.Mock(
+            side_effect=RuntimeError("Event loop is closed")
+        )
 
-    coro = asyncio.sleep(0)
-    with pytest.raises(RuntimeError):
-        thread.run_coroutine_threadsafe(coro)
+        coro = asyncio.sleep(0)
+        with pytest.raises(RuntimeError):
+            thread.run_coroutine_threadsafe(coro)
 
-    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+        assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+    finally:
+        thread.loop.close()
 
 
 async def test_thread_task_cancellation_after_stop(thread):
@@ -322,8 +327,8 @@ async def test_proxy_loop_stopping_async(thread, caplog):
     async def magic():
         nonlocal call_count
         call_count += 1
-        # Like a real `Gateway.disconnect()`, this cannot finish within the window: the
-        # loop stops with the task still pending, and closing drops it
+        # This never finishes by itself: were it accepted, the loop would stop with the
+        # task still pending, and closing would drop it
         await worker_loop.create_future()
 
     obj.test = magic
@@ -403,6 +408,29 @@ async def test_proxy_loop_stopping_sync(caplog):
         loop.close()
 
 
+async def test_proxy_loop_replaced():
+    """A proxy to a thread's previous loop is refused, even once the thread restarted."""
+    loop = asyncio.new_event_loop()
+    try:
+        # The thread let go of the loop but did not close it yet, and `start()` already
+        # cleared `stopping`
+        thread = EventLoopThread()
+        assert thread.loop is None
+        assert not thread.stopping
+
+        obj = mock.MagicMock()
+        obj.test = mock.AsyncMock()
+        proxy = ThreadsafeProxy(obj, loop, thread)
+
+        async with asyncio_timeout(1):
+            with pytest.raises(ConnectionResetError):
+                await proxy.test()
+
+        assert obj.test.call_count == 0
+    finally:
+        loop.close()
+
+
 async def test_proxy_stopping_ignored_without_thread(thread):
     """A proxy with no `EventLoopThread` behaves exactly as before."""
     obj = mock.MagicMock()
@@ -450,13 +478,15 @@ async def test_thread_start_clears_stopping():
         await thread_complete
 
     await thread.start()
-    assert not thread.stopping
-    result = await thread.run_coroutine_threadsafe(
-        asyncio.sleep(0, mock.sentinel.result)
-    )
-    assert result is mock.sentinel.result
+    try:
+        assert not thread.stopping
+        result = await thread.run_coroutine_threadsafe(
+            asyncio.sleep(0, mock.sentinel.result)
+        )
+        assert result is mock.sentinel.result
+    finally:
+        thread.force_stop()
 
-    thread.force_stop()
     async with asyncio_timeout(1):
         await thread.thread_complete
     [t.join(1) for t in threading.enumerate() if "bellows" in t.name]

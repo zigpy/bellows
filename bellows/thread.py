@@ -36,7 +36,7 @@ class EventLoopThread:
             try:
                 future = asyncio.run_coroutine_threadsafe(coroutine, loop)
             except RuntimeError:
-                # The worker thread may close the loop after our None check
+                # The loop was closed without `force_stop()`
                 coroutine.close()
                 raise
         return asyncio.wrap_future(future, loop=current_loop)
@@ -70,7 +70,8 @@ class EventLoopThread:
         async def init_task():
             current_loop.call_soon_threadsafe(thread_started_future.set_result, None)
 
-        self.stopping = False
+        with self.dispatch_lock:
+            self.stopping = False
 
         # Use current loop so current loop has a reference to the long-running thread
         # as one of its tasks
@@ -87,8 +88,8 @@ class EventLoopThread:
         # any moment, so work handed to it may never run.
         with self.dispatch_lock:
             self.stopping = True
+            loop = self.loop
 
-        loop = self.loop
         if loop is None or loop.is_closed():
             return
 
@@ -145,12 +146,6 @@ class ThreadsafeProxy:
 
             is_async = inspect.iscoroutinefunction(func)
 
-            def disconnected(message="Attempted to use a closed event loop"):
-                LOGGER.warning(message)
-                if is_async:
-                    # The caller waits for a result, which must not look like a success
-                    raise ConnectionResetError(message)
-
             def check_result_wrapper():
                 result = call()
                 if result is not None:
@@ -161,35 +156,42 @@ class ThreadsafeProxy:
                         ).format(self._obj.__class__.__name__, name)
                     )
 
+            thread = self._loop_thread
+            error = None
+
             with self._dispatch_lock:
                 if loop.is_closed():
-                    return disconnected()
-                if self._loop_thread is not None and self._loop_thread.stopping:
-                    # The loop is still open, but it has been asked to stop: anything
-                    # handed to it from here on may never run, and
+                    error = "Attempted to use a closed event loop"
+                elif thread is not None and (
+                    thread.stopping or thread.loop is not loop
+                ):
+                    # The loop is still open, but it has been asked to stop or its thread
+                    # already let go of it: anything handed to it may never run, and
                     # `run_coroutine_threadsafe()` will not complain. Without this branch
                     # the caller waits on a future that is never resolved -- a silent,
                     # unbounded hang.
-                    return disconnected(
-                        "Attempted to use an event loop that is shutting down"
-                    )
-
-                if not is_async:
+                    error = "Attempted to use an event loop that is shutting down"
+                elif is_async:
+                    coro = call()
+                    try:
+                        future = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except RuntimeError:
+                        # Without a thread to ask, the loop may close after our check
+                        coro.close()
+                        error = "Attempted to use a closed event loop"
+                else:
                     try:
                         loop.call_soon_threadsafe(check_result_wrapper)
                     except RuntimeError:
-                        # The worker thread may close the loop after our is_closed() check
-                        disconnected()
-                    return None
+                        # Without a thread to ask, the loop may close after our check
+                        error = "Attempted to use a closed event loop"
 
-                coro = call()
-                try:
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
-                except RuntimeError:
-                    # The worker thread may close the loop after our is_closed() check
-                    coro.close()
-                    return disconnected()
-
-            return asyncio.wrap_future(future, loop=curr_loop)
+            if error is not None:
+                LOGGER.warning(error)
+                if is_async:
+                    # The caller waits for a result, which must not look like a success
+                    raise ConnectionResetError(error)
+            elif is_async:
+                return asyncio.wrap_future(future, loop=curr_loop)
 
         return func_wrapper
