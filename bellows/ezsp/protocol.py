@@ -14,7 +14,7 @@ from zigpy.datastructures import PriorityDynamicBoundedSemaphore
 import zigpy.state
 
 from bellows.config import CONF_EZSP_POLICIES
-from bellows.exception import InvalidCommandError
+from bellows.exception import EzspError, InvalidCommandError
 from bellows.ezsp.fragmentation import FragmentManager
 import bellows.types as t
 
@@ -37,6 +37,7 @@ class ProtocolHandler(abc.ABC):
         self._handle_callback = cb_handler
         self._awaiting = {}
         self._gw = gateway
+        self._connection_lost = False
         self._seq = 0
         self.COMMANDS_BY_ID = {
             cmd_id: (name, tx_schema, rx_schema)
@@ -53,6 +54,10 @@ class ProtocolHandler(abc.ABC):
         self._address_table_cursor: int = 0
         self._fragment_manager = FragmentManager()
         self._fragment_ack_tasks: set[asyncio.Task] = set()
+
+    def connection_lost(self) -> None:
+        """The gateway's transport closed: nothing can be sent through it anymore."""
+        self._connection_lost = True
 
     def _ezsp_frame(self, name: str, *args: Any, **kwargs: Any) -> bytes:
         """Serialize the named frame and data."""
@@ -105,6 +110,11 @@ class ProtocolHandler(abc.ABC):
             )
 
         async with self._send_semaphore(priority=self._get_command_priority(name)):
+            # Checked here because the connection may be lost while waiting for our turn
+            if self._connection_lost:
+                LOGGER.debug("Couldn't send command %s. Connection was lost", name)
+                raise EzspError("Connection was lost")
+
             if delayed:
                 LOGGER.debug(
                     "Sending command  %s: %s %s after %0.2fs delay",

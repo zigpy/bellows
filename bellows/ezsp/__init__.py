@@ -57,6 +57,33 @@ WILDCARD_EUI64 = t.EUI64.convert("FF:FF:FF:FF:FF:FF:FF:FF")
 WELL_KNOWN_LINK_KEY = t.KeyData(b"ZigBeeAlliance09")
 
 
+class GatewayListener:
+    """Passes on what one gateway reports, until `EZSP` connects again.
+
+    A cancelled `EZSP.connect()` or `EZSP.disconnect()` returns while its gateway is
+    still closing. What that gateway reports afterwards is not about its replacement.
+    """
+
+    def __init__(self, ezsp: EZSP) -> None:
+        self._ezsp = ezsp
+
+    @property
+    def _is_current(self) -> bool:
+        return self._ezsp._gw_listener is self
+
+    def frame_received(self, data: bytes) -> None:
+        if self._is_current:
+            self._ezsp.frame_received(data)
+
+    def connection_lost(self, exc: BaseException | None) -> None:
+        if self._is_current:
+            self._ezsp.connection_lost(exc)
+
+    def enter_failed_state(self, code: t.NcpResetCode) -> None:
+        if self._is_current:
+            self._ezsp.enter_failed_state(code)
+
+
 class EZSP:
     _BY_VERSION = {
         v4.EZSPv4.VERSION: v4.EZSPv4,
@@ -83,6 +110,7 @@ class EZSP:
         self._ezsp_version = v4.EZSPv4.VERSION
         self._xncp_features = FirmwareFeatures.NONE
         self._gw = None
+        self._gw_listener: GatewayListener | None = None
         # Set once the gateway reports that its transport closed. The gateway then has
         # nothing left to close and, when it runs in its own thread, its event loop is
         # being torn down: nothing may be sent through it and nothing needs to be
@@ -164,6 +192,11 @@ class EZSP:
 
             try:
                 await self._startup_reset()
+
+                if self._transport_closed:
+                    # It closed after the last response came in
+                    raise ConnectionResetError("Connection was lost during startup")
+
                 break
             except asyncio.CancelledError:
                 # See below
@@ -215,7 +248,10 @@ class EZSP:
     async def connect(self, *, use_thread: bool = True) -> None:
         assert self._gw is None
         self._transport_closed = False
-        self._gw = await bellows.uart.connect(self._config, self, use_thread=use_thread)
+        self._gw_listener = GatewayListener(self)
+        self._gw = await bellows.uart.connect(
+            self._config, self._gw_listener, use_thread=use_thread
+        )
         await self.startup_reset()
 
     async def reset(self):
@@ -286,9 +322,14 @@ class EZSP:
             # A gateway whose transport already closed has nothing left to close, and
             # its worker loop may be gone: don't call into it
             if not self._transport_closed:
-                # Shielded because the gateway is dropped below: a caller cancelling us
-                # stops waiting for the port to close, but it is still closed
-                await asyncio.shield(self._gw.disconnect())
+                closing = self._gw.disconnect()
+
+                # There is nothing to wait for when the worker loop already closed and
+                # its `connection_lost()` is still queued onto this loop
+                if closing is not None:
+                    # Shielded because the gateway is dropped below: a caller cancelling
+                    # us stops waiting for the port to close, but it is still closed
+                    await asyncio.shield(closing)
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
@@ -414,6 +455,10 @@ class EZSP:
     def connection_lost(self, exc):
         """Lost serial connection."""
         self._transport_closed = True
+
+        if self._protocol is not None:
+            self._protocol.connection_lost()
+
         self._notify_connection_lost(exc)
 
     def enter_failed_state(self, code: t.NcpResetCode) -> None:

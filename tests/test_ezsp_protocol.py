@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
+from bellows.exception import EzspError
 from bellows.ezsp import EZSP
 import bellows.ezsp.v4
 import bellows.ezsp.v9
@@ -43,6 +44,24 @@ async def test_command(prot_hndl):
         )
 
         await coro
+
+    assert mock_send_data.mock_calls == [call(b"\x00\x00\x05")]
+
+
+async def test_queued_command_connection_lost(prot_hndl):
+    """A command waiting for its turn isn't sent once the connection was lost."""
+    with patch.object(prot_hndl._gw, "send_data") as mock_send_data:
+        first = asyncio.create_task(prot_hndl.command("nop"))
+        second = asyncio.create_task(prot_hndl.command("nop"))
+        await asyncio.sleep(0)
+
+        prot_hndl.connection_lost()
+        prot_hndl._awaiting[0][2].set_result(True)
+
+        assert await first is True
+
+        with pytest.raises(EzspError, match="Connection was lost"):
+            await second
 
     assert mock_send_data.mock_calls == [call(b"\x00\x00\x05")]
 
