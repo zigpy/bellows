@@ -3,6 +3,7 @@ import signal
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import click
 from click.testing import CliRunner
 import pytest
 import zigpy.appdb
@@ -97,6 +98,7 @@ def test_devices_without_current_loop(no_current_event_loop, tmp_path):
     assert "On/Off (6)" in result.output
 
 
+@pytest.mark.parametrize("stop_error", [None, asyncio.TimeoutError])
 @pytest.mark.parametrize(
     ("command", "start", "stop"),
     [
@@ -105,7 +107,7 @@ def test_devices_without_current_loop(no_current_event_loop, tmp_path):
     ],
 )
 def test_mfglib_cleanup_on_interrupt(
-    no_current_event_loop, monkeypatch, command, start, stop
+    no_current_event_loop, monkeypatch, command, start, stop, stop_error
 ):
     if threading.current_thread() is not threading.main_thread():
         pytest.skip("asyncio.run only handles SIGINT in the main thread")
@@ -122,8 +124,14 @@ def test_mfglib_cleanup_on_interrupt(
         signal.raise_signal(signal.SIGINT)
         return [0]
 
+    def stop_transmitting():
+        click.echo("Stopping", err=True)
+        if stop_error is not None:
+            raise stop_error
+        return [0]
+
     setattr(ezsp, start, AsyncMock(side_effect=press_ctrl_c))
-    setattr(ezsp, stop, AsyncMock(return_value=[0]))
+    setattr(ezsp, stop, AsyncMock(side_effect=stop_transmitting))
     ezsp.mfglibEnd = AsyncMock(return_value=[0])
     ezsp.disconnect = AsyncMock()
     monkeypatch.setattr(util, "setup", AsyncMock(return_value=ezsp))
@@ -135,8 +143,15 @@ def test_mfglib_cleanup_on_interrupt(
     finally:
         signal.signal(signal.SIGINT, previous_handler)
 
-    assert result.exit_code == 0, result.output
-    assert "Streamed on channel 15" in result.output
+    if stop_error is None:
+        assert result.exit_code == 0, result.output
+    else:
+        assert isinstance(result.exception, stop_error)
+
+    # The duration is taken when Ctrl-C arrives, not after the cleanup, and is printed
+    # even if the cleanup fails
+    before_cleanup, _, _ = result.output.partition("Stopping")
+    assert "Streamed on channel 15" in before_cleanup
     assert getattr(ezsp, stop).await_count == 1
     assert ezsp.mfglibEnd.await_count == 1
     assert ezsp.disconnect.await_count == 1

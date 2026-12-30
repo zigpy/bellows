@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import time
 
@@ -20,15 +21,8 @@ LOGGER = logging.getLogger(__name__)
 @click.pass_context
 def stream(ctx, channel, power):
     """Transmit random stream of characters on CHANNEL with POWER (in dBm)."""
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(_stream(ctx, channel, power))
-    except KeyboardInterrupt:
-        start_time = ctx.obj.get("start_time", None)
-        if start_time:
-            duration = time.time() - start_time
-            click.echo(
-                "\nStreamed on channel %d for %0.2fs" % (channel, duration), err=True
-            )
 
 
 async def _stream(ctx, channel, power):
@@ -46,9 +40,18 @@ async def _stream(ctx, channel, power):
         v = await s.mfglibStartStream()
         util.check(v[0], "Unable to start stream")
         click.echo("Started transmitting random stream of characters", err=True)
-        ctx.obj["start_time"] = time.time()
-        while True:
-            await asyncio.sleep(3600)
+        start_time = time.time()
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            # Ctrl-C: report the duration before the cleanup below, which takes time and
+            # may fail
+            duration = time.time() - start_time
+            click.echo(
+                "\nStreamed on channel %d for %0.2fs" % (channel, duration), err=True
+            )
+            raise
     finally:
         # Under `asyncio.run`, Ctrl-C cancels this task, so the cleanup runs here, in
         # the loop, before `asyncio.run` re-raises `KeyboardInterrupt`. Each step runs
