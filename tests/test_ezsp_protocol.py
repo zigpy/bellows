@@ -8,7 +8,6 @@ from bellows.ezsp import EZSP
 import bellows.ezsp.v4
 import bellows.ezsp.v9
 from bellows.ezsp.v9.commands import GetTokenDataRsp
-import bellows.ezsp.v14
 import bellows.types as t
 from bellows.types import NV3KeyId
 from bellows.uart import Gateway
@@ -293,9 +292,12 @@ async def test_incoming_fragmented_message_complete(prot_hndl, caplog):
         mock_ack.assert_called_with(sender, aps_frame_2, 2, 1)
 
 
-async def test_incoming_fragmented_message_complete_v14():
+@pytest.mark.parametrize("version", [14, 19, 20])
+async def test_incoming_fragmented_message_complete_v14(version: int):
     """Fragments are reassembled with the EZSPv14+ `incomingMessageHandler` layout."""
-    prot_hndl = bellows.ezsp.v14.EZSPv14(MagicMock(), MagicMock())
+    prot_hndl = EZSP._BY_VERSION[version](MagicMock(), MagicMock())
+    # EZSPv20 adds the receive channel between the timestamp and the message
+    channel = {"channel": 15} if version >= 20 else {}
     rx_schema = prot_hndl.COMMANDS["incomingMessageHandler"][2]
 
     sender = t.NWK(0x1D6F)
@@ -325,6 +327,7 @@ async def test_incoming_fragmented_message_complete_v14():
                 "lqi": 0xFF,
                 "rssi": -8,
                 "timestamp": 0x12345678,
+                **channel,
                 "message": payload,
             },
             rx_schema,
@@ -352,6 +355,7 @@ async def test_incoming_fragmented_message_complete_v14():
             0xFF,
             -8,
             0x12345678,
+            *channel.values(),
             b"complete message",
         ],
     )

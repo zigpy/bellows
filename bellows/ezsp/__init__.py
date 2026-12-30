@@ -37,11 +37,11 @@ from bellows.ezsp.xncp import (
 import bellows.types as t
 import bellows.uart
 
-from . import v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v16, v17, v18, v19
+from . import v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v16, v17, v18, v19, v20
 
 RESET_ATTEMPTS = 3
 
-EZSP_LATEST = v19.EZSPv19.VERSION
+EZSP_LATEST = v20.EZSPv20.VERSION
 LOGGER = logging.getLogger(__name__)
 MTOR_MIN_INTERVAL = 10
 MTOR_MAX_INTERVAL = 60
@@ -74,6 +74,7 @@ class EZSP:
         v17.EZSPv17.VERSION: v17.EZSPv17,
         v18.EZSPv18.VERSION: v18.EZSPv18,
         v19.EZSPv19.VERSION: v19.EZSPv19,
+        v20.EZSPv20.VERSION: v20.EZSPv20,
     }
 
     def __init__(self, device_config: dict, application: Any | None = None):

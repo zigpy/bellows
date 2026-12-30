@@ -525,6 +525,38 @@ def test_frame_handler_unicast(app, aps_frame, aps_options, tx_options):
     )
 
 
+@pytest.mark.parametrize("ezsp_version", [14, 19, 20])
+def test_frame_handler_unicast_v14(make_app, aps_frame, ezsp_version):
+    """An `incomingMessageHandler` frame from an EZSPv14+ NCP reaches zigpy."""
+    app = make_app({}, ezsp_version=ezsp_version)
+    protocol = app._ezsp._protocol
+    protocol._handle_callback = app.ezsp_callback_handler
+
+    protocol(
+        b"\x42\x00\x01"  # seq + control bytes
+        + t.uint16_t(0x0045).serialize()
+        + t.EmberIncomingMessageType.INCOMING_UNICAST.serialize()
+        + aps_frame.serialize()
+        + t.NWK(0xABCD).serialize()
+        + t.EUI64.convert("01:02:03:04:05:06:07:08").serialize()
+        + bytes([56, 78, 123])  # binding index, address index, LQI
+        + t.int8s(-45).serialize()
+        + t.uint32_t(0x12345678).serialize()  # timestamp
+        + (bytes([15]) if ezsp_version >= 20 else b"")  # receive channel
+        + t.LVBytes(b"test message").serialize()
+    )
+
+    assert app.packet_received.call_count == 1
+
+    packet = app.packet_received.mock_calls[0].args[0]
+    assert packet.profile_id == 0x1234
+    assert packet.cluster_id == 0x5678
+    assert packet.src.address == 0xABCD
+    assert packet.data.serialize() == b"test message"
+    assert packet.lqi == 123
+    assert packet.rssi == -45
+
+
 def test_frame_handler_broadcast(app, aps_frame):
     _handle_incoming_aps_frame(
         app, aps_frame, type=t.EmberIncomingMessageType.INCOMING_BROADCAST
