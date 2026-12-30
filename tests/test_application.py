@@ -88,19 +88,30 @@ def ieee(init=0):
 
 @pytest.fixture
 def make_app(monkeypatch, ieee):
-    def inner(config, send_timeout: float = 0.05, **kwargs):
+    def inner(config, send_timeout: float | None = 0.05, **kwargs):
         app_cfg = {**APP_CONFIG, **config}
         app = ControllerApplication(app_cfg)
 
         app._ezsp = _create_app_for_startup(
             app, nwk_type=t.EmberNodeType.COORDINATOR, ieee=ieee, **kwargs
         )
-        monkeypatch.setattr(
-            bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS", send_timeout
-        )
-        monkeypatch.setattr(
-            bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_BATTERY", send_timeout
-        )
+        if send_timeout is not None:
+            monkeypatch.setattr(
+                bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS", send_timeout
+            )
+            monkeypatch.setattr(
+                bellows.zigbee.application,
+                "MESSAGE_SEND_TIMEOUT_MAINS_RETRY",
+                send_timeout,
+            )
+            monkeypatch.setattr(
+                bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_BATTERY", send_timeout
+            )
+            monkeypatch.setattr(
+                bellows.zigbee.application,
+                "MESSAGE_SEND_TIMEOUT_BATTERY_RETRY",
+                send_timeout,
+            )
         app._ctrl_event.set()
         app._in_flight_msg = asyncio.Semaphore()
         app.handle_message = MagicMock()
@@ -1469,9 +1480,136 @@ async def test_send_packet_unicast_routing_error(
         )
 
 
+@pytest.mark.parametrize(
+    ("source_routing", "tx_options", "extended_timeout", "expected_timeout"),
+    [
+        # Unacked sends without APS retries
+        (False, zigpy.types.TransmitOptions.NONE, False, 3),
+        (False, zigpy.types.TransmitOptions.NONE, True, 8),
+        # Source routing disables FORCE_ROUTE_DISCOVERY -> no APS_OPTION_RETRY
+        (True, zigpy.types.TransmitOptions.FORCE_ROUTE_DISCOVERY, False, 3),
+        (True, zigpy.types.TransmitOptions.FORCE_ROUTE_DISCOVERY, True, 8),
+        # APS ACK enables APS_OPTION_RETRY (and own sleepy children still get
+        # EmberZNet's extended retry window even though bellows clears the flag)
+        (False, zigpy.types.TransmitOptions.ACK, False, 8),
+        (False, zigpy.types.TransmitOptions.ACK, True, 30),
+        (True, zigpy.types.TransmitOptions.ACK, False, 8),
+        (True, zigpy.types.TransmitOptions.ACK, True, 30),
+        # Forced route discovery without source routing enables APS_OPTION_RETRY
+        (False, zigpy.types.TransmitOptions.FORCE_ROUTE_DISCOVERY, False, 8),
+        (False, zigpy.types.TransmitOptions.FORCE_ROUTE_DISCOVERY, True, 30),
+    ],
+)
+async def test_send_packet_unicast_timeout(
+    make_app,
+    packet,
+    source_routing,
+    tx_options,
+    extended_timeout,
+    expected_timeout,
+):
+    app = make_app(
+        {zigpy.config.CONF_SOURCE_ROUTING: source_routing}, send_timeout=None
+    )
+
+    def send_unicast(*args, **kwargs):
+        asyncio.get_running_loop().call_soon(
+            app.ezsp_callback_handler,
+            "messageSentHandler",
+            list(
+                dict(
+                    type=t.EmberOutgoingMessageType.OUTGOING_DIRECT,
+                    indexOrDestination=0x1234,
+                    apsFrame=sentinel.aps,
+                    messageTag=MSG_TAG,
+                    status=bellows.types.sl_Status.OK,
+                    message=b"",
+                ).values()
+            ),
+        )
+        return [bellows.types.sl_Status.OK, 0x12]
+
+    app._ezsp.send_unicast = AsyncMock(
+        side_effect=send_unicast, spec=app._ezsp.send_unicast
+    )
+    app.get_sequence = MagicMock(return_value=MSG_TAG)
+
+    with patch(
+        "bellows.zigbee.application.asyncio_timeout", wraps=asyncio.timeout
+    ) as mock_timeout:
+        await app.send_packet(
+            packet.replace(
+                tx_options=tx_options,
+                extended_timeout=extended_timeout,
+            )
+        )
+
+    assert mock_timeout.mock_calls == [call(expected_timeout)]
+
+
+async def test_send_packet_unicast_retry_timeout_allows_late_sent_handler(
+    make_app, packet, monkeypatch
+):
+    """A send with APS retries waits longer than an unretried send."""
+    app = make_app({}, send_timeout=None)
+    monkeypatch.setattr(bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS", 0.02)
+    monkeypatch.setattr(
+        bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS_RETRY", 0.2
+    )
+
+    def send_unicast(*args, **kwargs):
+        asyncio.get_running_loop().call_later(
+            0.06,
+            app.ezsp_callback_handler,
+            "messageSentHandler",
+            list(
+                dict(
+                    type=t.EmberOutgoingMessageType.OUTGOING_DIRECT,
+                    indexOrDestination=0x1234,
+                    apsFrame=sentinel.aps,
+                    messageTag=MSG_TAG,
+                    status=bellows.types.sl_Status.OK,
+                    message=b"",
+                ).values()
+            ),
+        )
+        return [bellows.types.sl_Status.OK, 0x12]
+
+    app._ezsp.send_unicast = AsyncMock(
+        side_effect=send_unicast, spec=app._ezsp.send_unicast
+    )
+    app.get_sequence = MagicMock(return_value=MSG_TAG)
+
+    # Without APS_OPTION_RETRY, the shorter mains timeout fires before 0.06 s
+    with pytest.raises(TimeoutError):
+        await app.send_packet(
+            packet.replace(
+                tx_options=zigpy.types.TransmitOptions.NONE,
+                extended_timeout=False,
+            )
+        )
+
+    # Wait for the unretried test's scheduled callback to fire cleanly
+    await asyncio.sleep(0.06)
+
+    # With APS_OPTION_RETRY (FORCE_ROUTE_DISCOVERY), the retry timeout waits for it
+    await app.send_packet(
+        packet.replace(
+            tx_options=zigpy.types.TransmitOptions.FORCE_ROUTE_DISCOVERY,
+            extended_timeout=False,
+        )
+    )
+
+
 async def test_send_packet_unicast_concurrency(app, packet, monkeypatch):
     monkeypatch.setattr(bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS", 0.5)
+    monkeypatch.setattr(
+        bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_MAINS_RETRY", 0.5
+    )
     monkeypatch.setattr(bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_BATTERY", 0.5)
+    monkeypatch.setattr(
+        bellows.zigbee.application, "MESSAGE_SEND_TIMEOUT_BATTERY_RETRY", 0.5
+    )
 
     app._concurrent_requests_semaphore.max_concurrency = 12
 
