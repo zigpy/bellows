@@ -32,6 +32,7 @@ from bellows.config import (
     CONF_EZSP_CONFIG,
     CONF_EZSP_POLICIES,
     CONF_MANUAL_SOURCE_ROUTING,
+    CONF_PARAM_MAX_WATCHDOG_FAILURES,
     CONF_USE_THREAD,
     CONFIG_SCHEMA,
 )
@@ -72,7 +73,6 @@ EZSP_MULTICAST_NON_MEMBER_RADIUS = 3
 MFG_ID_RESET_DELAY = 180
 RESET_ATTEMPT_BACKOFF_TIME = 5
 NETWORK_UP_TIMEOUT_S = 10
-MAX_WATCHDOG_FAILURES = 4
 # The NCP and routers open their permit windows after the join window's timer starts,
 # keep the join keys a little longer so joins at the end of those windows still work
 JOIN_WINDOW_GRACE_S = 2
@@ -1619,7 +1619,7 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             # TODO: converted Silvercrest gateways break without this
             LOGGER.warning("Watchdog heartbeat timeout: %s", repr(exc))
             self._watchdog_failures += 1
-            if self._watchdog_failures > MAX_WATCHDOG_FAILURES:
+            if self._watchdog_failures > self.config[CONF_PARAM_MAX_WATCHDOG_FAILURES]:
                 self.state.counters[COUNTERS_CTRL][COUNTER_WATCHDOG].increment()
                 raise
         else:

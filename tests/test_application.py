@@ -1826,6 +1826,19 @@ async def test_watchdog(make_app, monkeypatch, ezsp_version):
         assert app._ezsp._protocol.readCounters.await_count >= 4
 
 
+@pytest.mark.parametrize("max_failures", [0, 1, 6])
+async def test_watchdog_max_failures(make_app, max_failures):
+    """The number of tolerated watchdog failures is configurable."""
+    app = make_app({config.CONF_PARAM_MAX_WATCHDOG_FAILURES: max_failures})
+    app._ezsp._protocol.readCounters.side_effect = TimeoutError
+
+    for _ in range(max_failures):
+        await app._watchdog_feed()
+
+    with pytest.raises(TimeoutError):
+        await app._watchdog_feed()
+
+
 async def test_watchdog_counters(app, monkeypatch, caplog):
     from bellows.zigbee import application
 
