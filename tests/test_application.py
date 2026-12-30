@@ -303,6 +303,11 @@ def _create_app_for_startup(
 
     proto.leaveNetwork.side_effect = mock_leave
     proto.getConfigurationValue.return_value = [t.EmberStatus.SUCCESS, 1]
+    proto.getParentChildParameters.return_value = [
+        0,
+        t.EUI64.convert("ff:ff:ff:ff:ff:ff:ff:ff"),
+        t.EmberNodeId(0xFFFF),
+    ]
     proto.networkState.return_value = [network_state]
     proto.setInitialSecurityState.return_value = [t.EmberStatus.SUCCESS]
     proto.formNetwork.return_value = [t.EmberStatus.SUCCESS]
@@ -2506,29 +2511,36 @@ async def test_connect_failure(app: ControllerApplication) -> None:
     assert len(ezsp.disconnect.mock_calls) == 1
 
 
-async def test_repair_tclk_partner_ieee(
-    app: ControllerApplication, ieee: zigpy_t.EUI64
+@pytest.mark.parametrize(
+    ("tclk_fixed", "children_fixed", "resets"),
+    [
+        (False, False, 0),
+        (True, False, 1),
+        (False, True, 1),
+        (True, True, 1),
+    ],
+)
+async def test_repairs_reset_once(
+    app: ControllerApplication,
+    ieee: zigpy_t.EUI64,
+    tclk_fixed: bool,
+    children_fixed: bool,
+    resets: int,
 ) -> None:
-    """Test that EZSP is reset after repairing TCLK."""
+    """Test that every repair runs and EZSP is reset once if any changed NVRAM."""
     app._reset = AsyncMock()
+    fix_tclk = AsyncMock(return_value=tclk_fixed)
+    fix_children = AsyncMock(return_value=children_fixed)
 
     with mock_for_startup(app, ieee), patch(
-        "bellows.zigbee.repairs.fix_invalid_tclk_partner_ieee",
-        AsyncMock(return_value=False),
-    ):
+        "bellows.zigbee.repairs.fix_invalid_tclk_partner_ieee", fix_tclk
+    ), patch("bellows.zigbee.repairs.fix_duplicate_children", fix_children):
         await app.connect()
         await app.start_network()
 
-    assert len(app._reset.mock_calls) == 0
-    app._reset.reset_mock()
-
-    with mock_for_startup(app, ieee), patch(
-        "bellows.zigbee.repairs.fix_invalid_tclk_partner_ieee",
-        AsyncMock(return_value=True),
-    ):
-        await app.start_network()
-
-    assert len(app._reset.mock_calls) == 1
+    assert fix_tclk.mock_calls == [call(app._ezsp)]
+    assert fix_children.mock_calls == [call(app._ezsp)]
+    assert len(app._reset.mock_calls) == resets
 
 
 @pytest.fixture
@@ -2768,6 +2780,56 @@ async def test_write_network_info(
             )
         )
     ]
+
+
+@pytest.mark.parametrize("has_children", [True, False])
+async def test_write_network_info_reset_order(
+    app: ControllerApplication,
+    ieee: zigpy_t.EUI64,
+    zigpy_backup: zigpy.backups.NetworkBackup,
+    has_children: bool,
+) -> None:
+    """Test that children are written while the network is stopped and then loaded."""
+    if not has_children:
+        zigpy_backup.network_info.children = []
+
+    calls = MagicMock()
+    calls.attach_mock(app._ezsp._protocol.formNetwork, "formNetwork")
+    calls.attach_mock(app._ezsp._protocol.write_child_data, "write_child_data")
+
+    with patch.object(app, "_reset") as reset, patch.object(
+        app, "_ensure_network_running"
+    ) as ensure_network_running:
+        calls.attach_mock(reset, "_reset")
+        calls.attach_mock(ensure_network_running, "_ensure_network_running")
+
+        await app.write_network_info(
+            node_info=zigpy_backup.node_info,
+            network_info=zigpy_backup.network_info,
+        )
+
+    # Everything after the network is formed
+    names = [name for name, _, _ in calls.mock_calls]
+    after_form = calls.mock_calls[names.index("formNetwork") + 1 :]
+
+    if has_children:
+        assert after_form == [
+            call._reset(),
+            call.write_child_data(
+                {
+                    t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:11"): zigpy_t.NWK(0x1234),
+                    t.EUI64.convert("11:22:33:44:55:66:77:88"): zigpy_t.NWK(0x5678),
+                }
+            ),
+            call._reset(),
+            call._ensure_network_running(),
+        ]
+    else:
+        # The NWK update ID is still only loaded from NVRAM after a reset
+        assert after_form == [
+            call._reset(),
+            call._ensure_network_running(),
+        ]
 
 
 async def test_write_network_info_unsupported_tx_power(
