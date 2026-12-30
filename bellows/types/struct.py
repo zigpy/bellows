@@ -13,7 +13,7 @@ class EmberNetworkParameters(EzspStruct):
     # The network's PAN identifier.
     panId: named.EmberPanId
     # A power setting, in dBm.
-    radioTxPower: basic.uint8_t
+    radioTxPower: basic.int8s
     # A radio channel.
     radioChannel: basic.uint8_t
     # The method used to initially join the network.
