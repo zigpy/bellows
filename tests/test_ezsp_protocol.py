@@ -8,6 +8,7 @@ from bellows.ezsp import EZSP
 import bellows.ezsp.v4
 import bellows.ezsp.v9
 from bellows.ezsp.v9.commands import GetTokenDataRsp
+import bellows.ezsp.v14
 import bellows.types as t
 from bellows.types import NV3KeyId
 from bellows.uart import Gateway
@@ -290,3 +291,67 @@ async def test_incoming_fragmented_message_complete(prot_hndl, caplog):
             in caplog.text
         )
         mock_ack.assert_called_with(sender, aps_frame_2, 2, 1)
+
+
+async def test_incoming_fragmented_message_complete_v14():
+    """Fragments are reassembled with the EZSPv14+ `incomingMessageHandler` layout."""
+    prot_hndl = bellows.ezsp.v14.EZSPv14(MagicMock(), MagicMock())
+    rx_schema = prot_hndl.COMMANDS["incomingMessageHandler"][2]
+
+    sender = t.NWK(0x1D6F)
+    aps_frames = [
+        t.EmberApsFrame(
+            profileId=260,
+            clusterId=65281,
+            sourceEndpoint=2,
+            destinationEndpoint=2,
+            options=33088,  # Includes APS_OPTION_FRAGMENT
+            groupId=0x0200 | index,  # fragment_count=2, fragment_index=index
+            sequence=238,
+        )
+        for index in range(2)
+    ]
+
+    def frame(aps_frame: t.EmberApsFrame, payload: bytes) -> bytes:
+        return b"\x90\x01\x01\x45\x00" + t.serialize_dict(
+            [],
+            {
+                "message_type": t.EmberIncomingMessageType.INCOMING_UNICAST,
+                "aps_frame": aps_frame,
+                "nwk": sender,
+                "eui64": t.EUI64.convert("00:11:22:33:44:55:66:77"),
+                "binding_index": 0xFF,
+                "address_index": 0xFF,
+                "lqi": 0xFF,
+                "rssi": -8,
+                "timestamp": 0x12345678,
+                "message": payload,
+            },
+            rx_schema,
+        )
+
+    with patch.object(prot_hndl, "_send_fragment_ack", new=AsyncMock()) as mock_ack:
+        prot_hndl(frame(aps_frames[0], b"complete "))
+        await asyncio.gather(*prot_hndl._fragment_ack_tasks)
+        prot_hndl._handle_callback.assert_not_called()
+        mock_ack.assert_called_with(sender, aps_frames[0], 2, 0)
+
+        prot_hndl(frame(aps_frames[1], b"message"))
+        await asyncio.gather(*prot_hndl._fragment_ack_tasks)
+        mock_ack.assert_called_with(sender, aps_frames[1], 2, 1)
+
+    prot_hndl._handle_callback.assert_called_once_with(
+        "incomingMessageHandler",
+        [
+            t.EmberIncomingMessageType.INCOMING_UNICAST,
+            aps_frames[1],
+            sender,
+            t.EUI64.convert("00:11:22:33:44:55:66:77"),
+            0xFF,
+            0xFF,
+            0xFF,
+            -8,
+            0x12345678,
+            b"complete message",
+        ],
+    )
