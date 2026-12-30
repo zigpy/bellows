@@ -1172,6 +1172,25 @@ async def test_cfg_initialize_skip():
         )
 
 
+async def test_cfg_initialize_disable_non_default():
+    """A config disabled with `None` that has no default is skipped."""
+
+    ezsp = await make_connected_ezsp(version=4)
+
+    ezsp.getConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS, 22))
+    ezsp.setConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS,))
+
+    await ezsp.write_config({"CONFIG_NEIGHBOR_TABLE_SIZE": None})
+
+    assert (
+        call(configId=t.EzspConfigId.CONFIG_NEIGHBOR_TABLE_SIZE, value=ANY)
+        not in ezsp.setConfigurationValue.mock_calls
+    )
+    ezsp.setConfigurationValue.assert_any_call(
+        configId=t.EzspConfigId.CONFIG_PACKET_BUFFER_COUNT, value=255
+    )
+
+
 async def test_unsupported_ezsp_version_startup(caplog):
     """Test that startup works with an unsupported EZSP version."""
     ezsp = make_ezsp(version=99)
