@@ -286,6 +286,12 @@ async def test_protocol_methods_after_transport_closed(ezsp_f):
     with pytest.raises(EzspError, match="Connection was lost"):
         await ezsp_f.leaveNetwork()
 
+    # A protocol object created after the loss knows about it as well
+    ezsp_f._switch_protocol_version(4)
+
+    with pytest.raises(EzspError, match="Connection was lost"):
+        await ezsp_f.leaveNetwork()
+
     assert ezsp_f._gw.send_data.mock_calls == []
 
 

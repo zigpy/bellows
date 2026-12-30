@@ -49,13 +49,23 @@ async def test_command(prot_hndl):
 
 
 async def test_queued_command_connection_lost(prot_hndl):
-    """A command waiting for its turn isn't sent once the connection was lost."""
+    """Commands aren't sent once the connection was lost.
+
+    A new command fails right away, even while another one still waits for its response.
+    One that was already queued fails when its turn comes.
+    """
     with patch.object(prot_hndl._gw, "send_data") as mock_send_data:
         first = asyncio.create_task(prot_hndl.command("nop"))
         second = asyncio.create_task(prot_hndl.command("nop"))
         await asyncio.sleep(0)
 
         prot_hndl.connection_lost()
+
+        with pytest.raises(EzspError, match="Connection was lost"):
+            async with asyncio.timeout(1):
+                await prot_hndl.command("nop")
+
+        assert not first.done()
         prot_hndl._awaiting[0][2].set_result(True)
 
         assert await first is True

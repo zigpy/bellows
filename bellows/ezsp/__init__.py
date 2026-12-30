@@ -278,6 +278,9 @@ class EZSP:
 
         self._protocol = self._BY_VERSION[version](self.handle_callback, self._gw)
 
+        if self._transport_closed:
+            self._protocol.connection_lost()
+
     async def version(self):
         ver, stack_type, stack_version = await self._command(
             "version", desiredProtocolVersion=self.ezsp_version

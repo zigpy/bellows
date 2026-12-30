@@ -59,6 +59,11 @@ class ProtocolHandler(abc.ABC):
         """The gateway's transport closed: nothing can be sent through it anymore."""
         self._connection_lost = True
 
+    def _check_connection(self, name: str) -> None:
+        if self._connection_lost:
+            LOGGER.debug("Couldn't send command %s. Connection was lost", name)
+            raise EzspError("Connection was lost")
+
     def _ezsp_frame(self, name: str, *args: Any, **kwargs: Any) -> bytes:
         """Serialize the named frame and data."""
         c, tx_schema, rx_schema = self.COMMANDS[name]
@@ -95,6 +100,10 @@ class ProtocolHandler(abc.ABC):
 
     async def command(self, name, *args, **kwargs) -> Any:
         """Serialize command and send it."""
+        # Fail before waiting for a turn: the command ahead of us may still be waiting for
+        # a response that will never come
+        self._check_connection(name)
+
         delayed = False
         send_time = None
 
@@ -110,10 +119,8 @@ class ProtocolHandler(abc.ABC):
             )
 
         async with self._send_semaphore(priority=self._get_command_priority(name)):
-            # Checked here because the connection may be lost while waiting for our turn
-            if self._connection_lost:
-                LOGGER.debug("Couldn't send command %s. Connection was lost", name)
-                raise EzspError("Connection was lost")
+            # The connection may have been lost while waiting for our turn
+            self._check_connection(name)
 
             if delayed:
                 LOGGER.debug(
