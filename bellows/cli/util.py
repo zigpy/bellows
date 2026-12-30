@@ -97,7 +97,13 @@ async def setup(dev, baudrate, cbh=None, configure=True):
     }
 
     app = bellows.zigbee.application.ControllerApplication(app_config)
-    await app.connect()
+
+    if configure:
+        await app.connect()
+    else:
+        # `app.connect()` also writes the default configuration and adds endpoints
+        app._ezsp = bellows.ezsp.EZSP(app.config[zigpy_conf.CONF_DEVICE], app)
+        await app._ezsp.connect()
 
     if cbh:
         app._ezsp.add_callback(cbh)
