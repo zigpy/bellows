@@ -249,10 +249,22 @@ class EZSP:
         assert self._gw is None
         self._transport_closed = False
         self._gw_listener = GatewayListener(self)
-        self._gw = await bellows.uart.connect(
-            self._config, self._gw_listener, use_thread=use_thread
-        )
-        await self.startup_reset()
+
+        try:
+            self._gw = await bellows.uart.connect(
+                self._config, self._gw_listener, use_thread=use_thread
+            )
+            await self.startup_reset()
+        except asyncio.CancelledError:
+            # `startup_reset()` disconnects by itself when it fails in any other way
+            try:
+                await self.disconnect()
+            except Exception:
+                LOGGER.warning(
+                    "Failed to disconnect after connecting was cancelled", exc_info=True
+                )
+
+            raise
 
     async def reset(self):
         LOGGER.debug("Resetting EZSP")
@@ -275,6 +287,12 @@ class EZSP:
             )
             # We replace the protocol object but keep the version correct
             version = EZSP_LATEST
+
+        # Commands still queued on the replaced object must not be sent anymore: their
+        # responses would go to the new one, and only that one hears about a lost
+        # connection
+        if self._protocol is not None:
+            self._protocol.connection_lost()
 
         self._protocol = self._BY_VERSION[version](self.handle_callback, self._gw)
 
@@ -473,6 +491,10 @@ class EZSP:
         # The transport is still open here: a reset can recover the NCP, and
         # `disconnect()` still has a transport to close
         self._notify_connection_lost(NcpFailure(code=code))
+
+    def detach_application(self) -> None:
+        """Stop reporting a lost connection to the application, which dropped us."""
+        self._application = None
 
     def _notify_connection_lost(self, exc: Exception) -> None:
         if self._application is not None:

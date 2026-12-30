@@ -244,8 +244,18 @@ class ControllerApplication(zigpy.application.ControllerApplication):
                         "Failed to disconnect after a connection failure", exc_info=True
                     )
                 finally:
-                    self._ezsp = None
+                    self._drop_ezsp()
             raise
+
+    def _drop_ezsp(self) -> None:
+        """Forget the EZSP object, which may still be closing after a cancellation.
+
+        We may have connected again when it reports that its connection was lost.
+        """
+        if self._ezsp is not None:
+            self._ezsp.detach_application()
+
+        self._ezsp = None
 
     async def _ensure_network_running(self) -> bool:
         """Ensures the network is currently running and returns whether or not the network
@@ -683,7 +693,7 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             try:
                 await self._ezsp.disconnect()
             finally:
-                self._ezsp = None
+                self._drop_ezsp()
 
     async def force_remove(self, dev):
         # This should probably be delivered to the parent device instead

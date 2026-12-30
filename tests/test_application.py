@@ -2539,6 +2539,66 @@ async def test_disconnect_failure(app: ControllerApplication) -> None:
     assert app._ezsp is None
 
 
+async def test_disconnect_concurrently(app: ControllerApplication) -> None:
+    """Test that a second disconnect while the first one is still closing is fine."""
+    ezsp = app._ezsp
+
+    async def disconnect():
+        await asyncio.sleep(0)
+
+    ezsp.disconnect = AsyncMock(side_effect=disconnect)
+
+    await asyncio.gather(app.disconnect(), app.disconnect())
+
+    assert app._ezsp is None
+    assert len(ezsp.disconnect.mock_calls) == 2
+
+
+@pytest.mark.parametrize("step", ["open", "startup", "disconnect"])
+async def test_cancelled_gateway_loss_not_reported(step: str) -> None:
+    """Test that a gateway still closing after a cancellation is not reported.
+
+    We may have connected again by the time it reports that its connection was lost.
+    """
+    app = ControllerApplication(APP_CONFIG)
+    app.connection_lost = MagicMock()
+    blocked = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        blocked.set()
+        await asyncio.get_running_loop().create_future()
+
+    with patch("bellows.uart.connect") as uart_connect:
+        if step == "open":
+            uart_connect.side_effect = block
+            task = asyncio.create_task(app.connect())
+        elif step == "startup":
+            uart_connect.return_value.reset = AsyncMock(side_effect=block)
+            task = asyncio.create_task(app.connect())
+        else:
+            app._ezsp = bellows.ezsp.EZSP(APP_CONFIG[config.CONF_DEVICE], app)
+
+            with patch.object(app._ezsp, "startup_reset"):
+                await app._ezsp.connect()
+
+            uart_connect.return_value.disconnect = AsyncMock(side_effect=block)
+            task = asyncio.create_task(app.disconnect())
+
+        async with asyncio.timeout(1):
+            await blocked.wait()
+
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert app._ezsp is None
+
+    listener = uart_connect.mock_calls[0].args[1]
+    listener.connection_lost(None)
+    assert app.connection_lost.mock_calls == []
+
+
 async def test_repair_tclk_partner_ieee(
     app: ControllerApplication, ieee: zigpy_t.EUI64
 ) -> None:

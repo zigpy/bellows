@@ -240,6 +240,26 @@ async def test_replaced_gateway_is_ignored():
     assert ezsp._application.connection_lost.mock_calls[1:] == [call(exc)]
 
 
+async def test_disconnect_reports_queued_connection_lost(ezsp_f):
+    """A loss still queued when `disconnect()` returns reaches the application."""
+    loop = asyncio.get_running_loop()
+    ezsp_f._application = MagicMock()
+    listener = ezsp_f._gw_listener
+
+    def gw_disconnect():
+        # The worker thread was faster than we are: the port is closed already
+        loop.call_soon(listener.connection_lost, None)
+        closed = loop.create_future()
+        closed.set_result(None)
+        return closed
+
+    ezsp_f._gw.disconnect = gw_disconnect
+    await ezsp_f.disconnect()
+    await asyncio.sleep(0)
+
+    assert ezsp_f._application.connection_lost.mock_calls == [call(None)]
+
+
 async def test_startup_error_kept_when_worker_teardown_cancels_disconnect():
     """Disconnecting after a failed startup doesn't replace the error with a cancel."""
     gw = MagicMock()
@@ -305,6 +325,33 @@ def test_attr(ezsp_f):
     m = ezsp_f.getValue
     assert isinstance(m, functools.partial)
     assert callable(m)
+
+
+async def test_queued_command_protocol_replaced(ezsp_f):
+    """A command still queued on a replaced protocol object is not sent."""
+    ezsp_f._gw.reset = AsyncMock()
+    ezsp_f._gw.send_data = AsyncMock()
+
+    protocol = ezsp_f._protocol
+    first = asyncio.create_task(protocol.command("nop"))
+    second = asyncio.create_task(protocol.command("nop"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(ezsp_f._gw.send_data.mock_calls) == 1
+
+    await ezsp_f.reset()
+    assert ezsp_f._protocol is not protocol
+    ezsp_f.connection_lost(ConnectionResetError("Remote server closed connection"))
+
+    [(_, _, response)] = protocol._awaiting.values()
+    response.set_result(True)
+    assert await first is True
+
+    with pytest.raises(EzspError, match="Connection was lost"):
+        async with asyncio_timeout(1):
+            await second
+
+    assert len(ezsp_f._gw.send_data.mock_calls) == 1
 
 
 async def test_non_existent_attr(ezsp_f):
@@ -734,6 +781,33 @@ async def test_ezsp_connect_cancelled_without_transport_closed():
         with patch.object(ezsp, "_startup_reset", side_effect=asyncio.CancelledError()):
             with pytest.raises(asyncio.CancelledError):
                 await ezsp.connect()
+
+
+@pytest.mark.parametrize("disconnect_error", [None, RuntimeError("Uh oh")])
+async def test_ezsp_connect_cancelled_by_caller_disconnects(disconnect_error):
+    """Cancelling `connect()` during the startup reset closes the gateway."""
+    loop = asyncio.get_running_loop()
+    started = loop.create_future()
+
+    with patch("bellows.uart.connect") as conn_mock:
+        gw = conn_mock.return_value
+        gw.disconnect = AsyncMock(side_effect=disconnect_error)
+        ezsp = make_ezsp(version=4)
+
+        async def startup_reset_mock():
+            started.set_result(None)
+            await loop.create_future()
+
+        with patch.object(ezsp, "_startup_reset", side_effect=startup_reset_mock):
+            connect_task = asyncio.create_task(ezsp.connect())
+            await started
+            connect_task.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await connect_task
+
+    assert gw.disconnect.await_count == 1
+    assert ezsp._gw is None
 
 
 async def test_ezsp_connect_cancelled_by_caller_after_transport_closed():
