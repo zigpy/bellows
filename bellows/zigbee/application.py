@@ -76,6 +76,8 @@ MAX_WATCHDOG_FAILURES = 4
 # The NCP and routers open their permit windows after the join window's timer starts,
 # keep the join keys a little longer so joins at the end of those windows still work
 JOIN_WINDOW_GRACE_S = 2
+# How long to wait for the NCP to stop allowing joins when disconnecting
+JOIN_WINDOW_CLOSE_TIMEOUT_S = 2
 # The NCP transmits a GPDF about 20ms after taking it from its queue, but drops some
 # without reporting them
 GPDF_SENT_GRACE_S = 1
@@ -673,8 +675,19 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         # TODO: how do you shut down the stack?
         self.controller_event.clear()
         if self._ezsp is not None:
-            await self._ezsp.disconnect()
-            self._ezsp = None
+            ezsp = self._ezsp
+
+            try:
+                # Closing the join window sends commands, wait for it while we still can
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio_timeout(JOIN_WINDOW_CLOSE_TIMEOUT_S):
+                        await self._close_join_window()
+            finally:
+                await ezsp.disconnect()
+
+                # Another call may have disconnected already, keep a newer connection
+                if self._ezsp is ezsp:
+                    self._ezsp = None
 
     async def force_remove(self, dev):
         # This should probably be delivered to the parent device instead
