@@ -2546,7 +2546,8 @@ async def test_reconnect_while_still_closing(cancelled_connect: bool) -> None:
     app.connection_lost = MagicMock()
     app.register_endpoints = AsyncMock()
 
-    old, new = (MagicMock(spec_set=bellows.ezsp.EZSP(APP_CONFIG)) for _ in range(2))
+    spec = bellows.ezsp.EZSP(APP_CONFIG[config.CONF_DEVICE])
+    old, new = (MagicMock(spec_set=spec) for _ in range(2))
     closing = asyncio.Event()
     closed = asyncio.Event()
 
