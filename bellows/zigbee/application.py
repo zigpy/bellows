@@ -224,38 +224,40 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         return float(actual_power)
 
     async def connect(self) -> None:
-        self._ezsp = bellows.ezsp.EZSP(self.config[zigpy.config.CONF_DEVICE], self)
+        ezsp = self._ezsp = bellows.ezsp.EZSP(
+            self.config[zigpy.config.CONF_DEVICE], self
+        )
 
         try:
-            await self._ezsp.connect(use_thread=self.config[CONF_USE_THREAD])
+            await ezsp.connect(use_thread=self.config[CONF_USE_THREAD])
 
             # Writing config is required here because network info can't be loaded
-            await self._ezsp.write_config(self.config[CONF_EZSP_CONFIG])
+            await ezsp.write_config(self.config[CONF_EZSP_CONFIG])
 
             self._created_device_endpoints.clear()
             await self.register_endpoints()
         except (Exception, asyncio.CancelledError):
-            if self._ezsp is not None:
-                try:
-                    await self._ezsp.disconnect()
-                except Exception:
-                    # Don't let cleanup failures mask why connecting failed
-                    LOGGER.warning(
-                        "Failed to disconnect after a connection failure", exc_info=True
-                    )
-                finally:
-                    self._drop_ezsp()
+            try:
+                await ezsp.disconnect()
+            except Exception:
+                # Don't let cleanup failures mask why connecting failed
+                LOGGER.warning(
+                    "Failed to disconnect after a connection failure", exc_info=True
+                )
+            finally:
+                self._drop_ezsp(ezsp)
             raise
 
-    def _drop_ezsp(self) -> None:
-        """Forget the EZSP object, which may still be closing after a cancellation.
+    def _drop_ezsp(self, ezsp: bellows.ezsp.EZSP) -> None:
+        """Forget an EZSP object, which may still be closing after a cancellation.
 
-        We may have connected again when it reports that its connection was lost.
+        We may have connected again when it reports that its connection was lost, or
+        even before we get here.
         """
-        if self._ezsp is not None:
-            self._ezsp.detach_application()
+        ezsp.detach_application()
 
-        self._ezsp = None
+        if self._ezsp is ezsp:
+            self._ezsp = None
 
     async def _ensure_network_running(self) -> bool:
         """Ensures the network is currently running and returns whether or not the network
@@ -689,11 +691,12 @@ class ControllerApplication(zigpy.application.ControllerApplication):
     async def disconnect(self):
         # TODO: how do you shut down the stack?
         self.controller_event.clear()
-        if self._ezsp is not None:
+        ezsp = self._ezsp
+        if ezsp is not None:
             try:
-                await self._ezsp.disconnect()
+                await ezsp.disconnect()
             finally:
-                self._drop_ezsp()
+                self._drop_ezsp(ezsp)
 
     async def force_remove(self, dev):
         # This should probably be delivered to the parent device instead

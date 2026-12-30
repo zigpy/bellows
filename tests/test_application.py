@@ -2539,19 +2539,42 @@ async def test_disconnect_failure(app: ControllerApplication) -> None:
     assert app._ezsp is None
 
 
-async def test_disconnect_concurrently(app: ControllerApplication) -> None:
-    """Test that a second disconnect while the first one is still closing is fine."""
-    ezsp = app._ezsp
+@pytest.mark.parametrize("cancelled_connect", [False, True])
+async def test_reconnect_while_still_closing(cancelled_connect: bool) -> None:
+    """Test that cleaning up an old connection leaves a newer one alone."""
+    app = ControllerApplication(APP_CONFIG)
+    app.connection_lost = MagicMock()
+    app.register_endpoints = AsyncMock()
+
+    old, new = (MagicMock(spec_set=bellows.ezsp.EZSP(APP_CONFIG)) for _ in range(2))
+    closing = asyncio.Event()
+    closed = asyncio.Event()
 
     async def disconnect():
-        await asyncio.sleep(0)
+        closing.set()
+        await closed.wait()
 
-    ezsp.disconnect = AsyncMock(side_effect=disconnect)
+    old.disconnect.side_effect = disconnect
 
-    await asyncio.gather(app.disconnect(), app.disconnect())
+    with patch("bellows.ezsp.EZSP", side_effect=[old, new]):
+        if cancelled_connect:
+            old.connect.side_effect = asyncio.CancelledError()
+            tasks = [asyncio.create_task(app.connect())]
+        else:
+            await app.connect()
+            tasks = [asyncio.create_task(app.disconnect()) for _ in range(2)]
 
-    assert app._ezsp is None
-    assert len(ezsp.disconnect.mock_calls) == 2
+        async with asyncio.timeout(1):
+            await closing.wait()
+
+        await app.connect()
+        closed.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert app._ezsp is new
+    assert len(old.detach_application.mock_calls) == len(tasks)
+    assert new.disconnect.mock_calls == []
+    assert new.detach_application.mock_calls == []
 
 
 @pytest.mark.parametrize("step", ["open", "startup", "disconnect"])
