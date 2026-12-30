@@ -343,6 +343,10 @@ class EZSP:
         finally:
             self._gw = None
 
+            # Commands still queued must not be sent through the dropped gateway
+            if self._protocol is not None:
+                self._protocol.connection_lost()
+
     async def _command(self, name: str, *args: Any, **kwargs: Any) -> Any:
         command = getattr(self._protocol, name)
 

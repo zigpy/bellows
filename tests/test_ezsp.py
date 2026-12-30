@@ -85,10 +85,16 @@ async def test_reset(ezsp_f):
 
 
 async def test_disconnect(ezsp_f):
-    gw_disconnect = ezsp_f._gw.disconnect
+    gw = ezsp_f._gw
     await ezsp_f.disconnect()
-    assert len(gw_disconnect.mock_calls) == 1
+    assert len(gw.disconnect.mock_calls) == 1
     assert ezsp_f._gw is None
+
+    # The protocol doesn't use the dropped gateway anymore
+    with pytest.raises(EzspError, match="Connection was lost"):
+        await ezsp_f.leaveNetwork()
+
+    assert gw.send_data.mock_calls == []
 
 
 async def test_disconnect_after_transport_closed(ezsp_f):
