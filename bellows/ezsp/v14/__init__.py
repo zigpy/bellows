@@ -37,6 +37,11 @@ class EZSPv14(EZSPv13):
             if status != t.sl_Status.OK:
                 continue
 
+            # Ignore entries without a known NWK address (unused, unknown, or with
+            # address discovery underway)
+            if nwk in t.EmberDistinguishedNodeId.__members__.values():
+                continue
+
             if eui64 in (
                 t.EUI64.convert("00:00:00:00:00:00:00:00"),
                 t.EUI64.convert("FF:FF:FF:FF:FF:FF:FF:FF"),
