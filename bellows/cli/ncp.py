@@ -23,14 +23,20 @@ async def config(ctx, config, all_):
     s = await util.setup(
         ctx.obj["device"], ctx.obj["baudrate"], util.print_cb, configure=False
     )
+    try:
+        await _config(s, config, all_)
+    finally:
+        # Until `disconnect()`, the serial worker thread keeps the process from exiting
+        await s.disconnect()
 
+
+async def _config(s, config, all_):
     if all_:
         for config in t.EzspConfigId:
             v = await s.getConfigurationValue(config)
             if v[0] == t.EzspStatus.ERROR_INVALID_ID:
                 continue
             click.echo(f"{config.name}={v[1]}")
-        await s.disconnect()
         return
 
     if "=" in config:
@@ -54,7 +60,6 @@ async def config(ctx, config, all_):
 
         v = await s.setConfigurationValue(config, value)
         click.echo(v)
-        await s.disconnect()
         return
 
     v = await s.getConfigurationValue(config)
