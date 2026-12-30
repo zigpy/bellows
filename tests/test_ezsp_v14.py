@@ -116,6 +116,12 @@ async def test_read_address_table(ezsp_f):
                 t.EmberNodeId(0x1234),
                 t.EUI64.convert("ab:cd:ab:cd:ab:cd:ab:cd"),
             ),
+            # Bogus entry: a normal NWK address but no valid EUI64
+            19: (
+                t.sl_Status.OK,
+                t.EmberNodeId(0x5678),
+                t.EUI64.convert("00:00:00:00:00:00:00:00"),
+            ),
         }.get(index, default)
 
     ezsp_f.getAddressTableInfo.side_effect = get_addr_table_info
