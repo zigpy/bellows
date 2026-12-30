@@ -119,12 +119,40 @@ async def test_read_address_table(ezsp_f):
         }.get(index, default)
 
     ezsp_f.getAddressTableInfo.side_effect = get_addr_table_info
-    ezsp_f.getConfigurationValue.return_value = (t.sl_Status.OK, 20)
+    ezsp_f.getConfigurationValue.side_effect = lambda configId: {
+        t.EzspConfigId.CONFIG_ADDRESS_TABLE_SIZE: (t.sl_Status.OK, 16),
+        t.EzspConfigId.CONFIG_TRUST_CENTER_ADDRESS_CACHE_SIZE: (t.sl_Status.OK, 3),
+    }[configId]
 
     address_table = [key async for key in ezsp_f.read_address_table()]
     assert address_table == [
         (0x44CB, t.EUI64.convert("cc:cc:cc:ff:fe:e6:8e:ca")),
         (0x0702, t.EUI64.convert("ec:1b:bd:ff:fe:2f:41:a4")),
+    ]
+
+    assert ezsp_f.getAddressTableInfo.mock_calls == [
+        call(index=i) for i in range(16 + 3)
+    ]
+
+
+async def test_read_address_table_unknown_cache_size(ezsp_f):
+    """More slots are read if the size of the Trust Center cache is unknown."""
+    ezsp_f.getConfigurationValue.side_effect = lambda configId: {
+        t.EzspConfigId.CONFIG_ADDRESS_TABLE_SIZE: (t.sl_Status.OK, 16),
+        t.EzspConfigId.CONFIG_TRUST_CENTER_ADDRESS_CACHE_SIZE: (
+            t.sl_Status.INVALID_PARAMETER,
+            0,
+        ),
+    }[configId]
+    ezsp_f.getAddressTableInfo.return_value = (
+        t.sl_Status.NOT_FOUND,
+        t.EmberNodeId(0xFFFF),
+        t.EUI64.convert("00:00:00:00:00:00:00:00"),
+    )
+
+    assert [row async for row in ezsp_f.read_address_table()] == []
+    assert ezsp_f.getAddressTableInfo.mock_calls == [
+        call(index=i) for i in range(16 + 100)
     ]
 
 

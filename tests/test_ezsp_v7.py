@@ -53,6 +53,7 @@ async def test_read_child_data(ezsp_f):
         )
 
     ezsp_f.getChildData.side_effect = get_child_data
+    ezsp_f.getConfigurationValue.return_value = (t.EzspStatus.SUCCESS, 32)
 
     child_data = [row async for row in ezsp_f.read_child_data()]
     assert child_data == [
@@ -62,6 +63,21 @@ async def test_read_child_data(ezsp_f):
             t.EmberNodeType.SLEEPY_END_DEVICE,
         )
     ]
+
+    # Only the slots that exist are read
+    assert ezsp_f.getChildData.mock_calls == [call(index=i) for i in range(32)]
+
+
+async def test_read_child_data_unknown_table_size(ezsp_f):
+    """Every possible slot is read if the size of the child table is unknown."""
+    ezsp_f.getConfigurationValue.return_value = (t.EzspStatus.ERROR_INVALID_ID, 0)
+    ezsp_f.getChildData.return_value = (
+        t.EmberStatus.NOT_JOINED,
+        t.EmberChildDataV7(),
+    )
+
+    assert [row async for row in ezsp_f.read_child_data()] == []
+    assert ezsp_f.getChildData.mock_calls == [call(index=i) for i in range(256)]
 
 
 async def test_clear_gp_tables(ezsp_f) -> None:

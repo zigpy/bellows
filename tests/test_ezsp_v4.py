@@ -69,6 +69,7 @@ async def test_read_child_data(ezsp_f):
         )
 
     ezsp_f.getChildData.side_effect = get_child_data
+    ezsp_f.getConfigurationValue.return_value = (t.EzspStatus.SUCCESS, 32)
 
     child_data = [row async for row in ezsp_f.read_child_data()]
     assert child_data == [
@@ -78,6 +79,9 @@ async def test_read_child_data(ezsp_f):
             t.EmberNodeType.SLEEPY_END_DEVICE,
         )
     ]
+
+    # Only the slots that exist are read
+    assert ezsp_f.getChildData.mock_calls == [call(index=i) for i in range(32)]
 
 
 async def test_read_link_keys(ezsp_f):
