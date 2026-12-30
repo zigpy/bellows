@@ -80,6 +80,13 @@ async def test_connect_threaded(monkeypatch):
     threads = [t for t in threading.enumerate() if "bellows" in t.name]
     assert len(threads) == 0
 
+    # The proxy has to know its thread, to see that it is stopping
+    assert gw._loop_thread.stopping
+
+    # Nothing was sent, so this must not look like a successful reset
+    with pytest.raises(ConnectionResetError):
+        await gw.reset()
+
 
 async def test_connect_threaded_failure(monkeypatch):
     appmock = MagicMock()
