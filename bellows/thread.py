@@ -4,6 +4,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import threading
 
 LOGGER = logging.getLogger(__name__)
 
@@ -19,20 +20,25 @@ class EventLoopThread:
         # "will this loop still run what I hand it?" during the shutdown window: between
         # `force_stop()` and `loop.close()` the loop accepts work it will never run.
         self.stopping = False
+        # Held while setting `stopping`, and while checking it and handing work to the
+        # loop. Work is then either refused, or queued ahead of the shutdown, which runs or
+        # cancels it before the loop stops.
+        self.dispatch_lock = threading.Lock()
 
     def run_coroutine_threadsafe(self, coroutine):
         current_loop = asyncio.get_event_loop()
-        # Snapshot: the worker thread publishes `None` when it exits
-        loop = self.loop
-        if loop is None or self.stopping:
-            coroutine.close()
-            raise RuntimeError("Event loop is not running")
-        try:
-            future = asyncio.run_coroutine_threadsafe(coroutine, loop)
-        except RuntimeError:
-            # The worker thread may close the loop after our None check
-            coroutine.close()
-            raise
+        with self.dispatch_lock:
+            # Snapshot: the worker thread publishes `None` when it exits
+            loop = self.loop
+            if loop is None or self.stopping:
+                coroutine.close()
+                raise RuntimeError("Event loop is not running")
+            try:
+                future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+            except RuntimeError:
+                # The worker thread may close the loop after our None check
+                coroutine.close()
+                raise
         return asyncio.wrap_future(future, loop=current_loop)
 
     def _thread_main(self, init_task):
@@ -79,7 +85,8 @@ class EventLoopThread:
     def force_stop(self):
         # Published before anything is scheduled below: from here on the loop may stop at
         # any moment, so work handed to it may never run.
-        self.stopping = True
+        with self.dispatch_lock:
+            self.stopping = True
 
         loop = self.loop
         if loop is None or loop.is_closed():
@@ -103,6 +110,9 @@ class ThreadsafeProxy:
     """Proxy class which enforces threadsafe non-blocking calls
     This class can be used to wrap an object to ensure any calls
     using that object's methods are done on a particular event loop
+
+    Once that loop is closed or shutting down, calls to normal methods are dropped and
+    calls to async methods raise `ConnectionResetError`.
     """
 
     def __init__(self, obj, obj_loop, loop_thread=None):
@@ -111,6 +121,11 @@ class ThreadsafeProxy:
         # The `EventLoopThread` running `obj_loop`, when there is one. Only it knows that a
         # stop has been requested; the loop object itself still looks perfectly usable.
         self._loop_thread = loop_thread
+        self._dispatch_lock = (
+            contextlib.nullcontext()
+            if loop_thread is None
+            else loop_thread.dispatch_lock
+        )
 
     def __getattr__(self, name):
         func = getattr(self._obj, name)
@@ -128,50 +143,53 @@ class ThreadsafeProxy:
             if loop == curr_loop:
                 return call()
 
-            def disconnected_result(message="Attempted to use a closed event loop"):
-                # Disconnected: sync calls are dropped, async calls resolve to None
-                LOGGER.warning(message)
-                if not inspect.iscoroutinefunction(func):
-                    return None
-                future = curr_loop.create_future()
-                future.set_result(None)
-                return future
+            is_async = inspect.iscoroutinefunction(func)
 
-            if loop.is_closed():
-                return disconnected_result()
-            if self._loop_thread is not None and self._loop_thread.stopping:
-                # The loop is still open, but it has been asked to stop: anything handed
-                # to it from here on may never run, and `run_coroutine_threadsafe()` will
-                # not complain. Without this branch the caller waits on a future that is
-                # never resolved -- a silent, unbounded hang.
-                return disconnected_result(
-                    "Attempted to use an event loop that is shutting down"
-                )
-            if inspect.iscoroutinefunction(func):
+            def disconnected(message="Attempted to use a closed event loop"):
+                LOGGER.warning(message)
+                if is_async:
+                    # The caller waits for a result, which must not look like a success
+                    raise ConnectionResetError(message)
+
+            def check_result_wrapper():
+                result = call()
+                if result is not None:
+                    raise TypeError(
+                        (
+                            "ThreadsafeProxy can only wrap functions with no return"
+                            "value \nUse an async method to return values: {}.{}"
+                        ).format(self._obj.__class__.__name__, name)
+                    )
+
+            with self._dispatch_lock:
+                if loop.is_closed():
+                    return disconnected()
+                if self._loop_thread is not None and self._loop_thread.stopping:
+                    # The loop is still open, but it has been asked to stop: anything
+                    # handed to it from here on may never run, and
+                    # `run_coroutine_threadsafe()` will not complain. Without this branch
+                    # the caller waits on a future that is never resolved -- a silent,
+                    # unbounded hang.
+                    return disconnected(
+                        "Attempted to use an event loop that is shutting down"
+                    )
+
+                if not is_async:
+                    try:
+                        loop.call_soon_threadsafe(check_result_wrapper)
+                    except RuntimeError:
+                        # The worker thread may close the loop after our is_closed() check
+                        disconnected()
+                    return None
+
                 coro = call()
                 try:
                     future = asyncio.run_coroutine_threadsafe(coro, loop)
                 except RuntimeError:
                     # The worker thread may close the loop after our is_closed() check
                     coro.close()
-                    return disconnected_result()
-                return asyncio.wrap_future(future, loop=curr_loop)
-            else:
+                    return disconnected()
 
-                def check_result_wrapper():
-                    result = call()
-                    if result is not None:
-                        raise TypeError(
-                            (
-                                "ThreadsafeProxy can only wrap functions with no return"
-                                "value \nUse an async method to return values: {}.{}"
-                            ).format(self._obj.__class__.__name__, name)
-                        )
-
-                try:
-                    loop.call_soon_threadsafe(check_result_wrapper)
-                except RuntimeError:
-                    # The worker thread may close the loop after our is_closed() check
-                    return disconnected_result()
+            return asyncio.wrap_future(future, loop=curr_loop)
 
         return func_wrapper

@@ -195,7 +195,7 @@ async def test_proxy_loop_closed():
 
 
 async def test_proxy_loop_closed_async():
-    """An async call through a proxy to a closed loop is awaitable and resolves to None."""
+    """An async call through a proxy to a closed loop raises, it does not succeed."""
     loop = asyncio.new_event_loop()
     obj = mock.MagicMock()
     call_count = 0
@@ -208,7 +208,8 @@ async def test_proxy_loop_closed_async():
     proxy = ThreadsafeProxy(obj, loop)
     loop.close()
 
-    assert await proxy.test() is None
+    with pytest.raises(ConnectionResetError):
+        await proxy.test()
     assert call_count == 0
 
 
@@ -218,11 +219,9 @@ async def test_proxy_loop_closed_during_async_dispatch(caplog):
     loop = asyncio.new_event_loop()
     try:
         obj = mock.MagicMock()
-        call_count = 0
 
         async def magic():
-            nonlocal call_count
-            call_count += 1
+            pass
 
         obj.test = magic
         proxy = ThreadsafeProxy(obj, loop)
@@ -230,9 +229,16 @@ async def test_proxy_loop_closed_during_async_dispatch(caplog):
             side_effect=RuntimeError("Event loop is closed")
         )
 
-        assert await proxy.test() is None
+        with mock.patch(
+            "bellows.thread.asyncio.run_coroutine_threadsafe",
+            wraps=asyncio.run_coroutine_threadsafe,
+        ) as run_mock:
+            with pytest.raises(ConnectionResetError):
+                await proxy.test()
 
-        assert call_count == 0
+        # Closed without having run
+        coro = run_mock.mock_calls[0].args[0]
+        assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
         assert "Attempted to use a closed event loop" in caplog.text
     finally:
         loop.close()
@@ -263,9 +269,12 @@ async def test_thread_run_coroutine_threadsafe_loop_not_running():
     thread = EventLoopThread()
     assert thread.loop is None
 
+    coro = asyncio.sleep(0)
     with pytest.raises(RuntimeError):
-        # The coroutine is closed internally: no "never awaited" RuntimeWarning
-        thread.run_coroutine_threadsafe(asyncio.sleep(0))
+        thread.run_coroutine_threadsafe(coro)
+
+    # The coroutine is closed internally: no "never awaited" RuntimeWarning
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
 
 
 @pytest.mark.filterwarnings("error::RuntimeWarning")
@@ -305,7 +314,7 @@ async def test_thread_task_cancellation_after_stop(thread):
 
 @pytest.mark.filterwarnings("error::RuntimeWarning")
 async def test_proxy_loop_stopping_async(thread, caplog):
-    """An async call dispatched after `force_stop()` resolves instead of hanging."""
+    """An async call dispatched after `force_stop()` raises instead of hanging."""
     obj = mock.MagicMock()
     call_count = 0
     worker_loop = thread.loop
@@ -328,10 +337,50 @@ async def test_proxy_loop_stopping_async(thread, caplog):
     async with asyncio_timeout(1):
         # `run_coroutine_threadsafe()` accepts work for a stopping loop without raising,
         # so without the patch this awaits a future that is never resolved
-        assert await proxy.test() is None
+        with pytest.raises(ConnectionResetError):
+            await proxy.test()
 
     assert call_count == 0
     assert "Attempted to use an event loop that is shutting down" in caplog.text
+
+
+@pytest.mark.parametrize("through_proxy", [True, False])
+async def test_force_stop_during_dispatch(thread, through_proxy):
+    """A stop requested while a call is being dispatched does not strand the call."""
+    worker_loop = thread.loop
+    main_thread = threading.current_thread()
+    call_soon_threadsafe = worker_loop.call_soon_threadsafe
+    stopper = threading.Thread(target=thread.force_stop)
+
+    async def magic():
+        return mock.sentinel.result
+
+    def stop_before_dispatch(*args, **kwargs):
+        if threading.current_thread() is main_thread:
+            # We were let through but have not handed over our work yet. The stop has to
+            # wait for us: without the lock, the loop would be gone after this.
+            stopper.start()
+            stopper.join(0.2)
+            assert not thread.stopping
+
+        return call_soon_threadsafe(*args, **kwargs)
+
+    obj = mock.MagicMock()
+    obj.test = magic
+    proxy = ThreadsafeProxy(obj, worker_loop, thread)
+
+    with mock.patch.object(worker_loop, "call_soon_threadsafe", stop_before_dispatch):
+        if through_proxy:
+            future = proxy.test()
+        else:
+            future = thread.run_coroutine_threadsafe(magic())
+
+    async with asyncio_timeout(1):
+        assert await future is mock.sentinel.result
+        await thread.thread_complete
+
+    stopper.join(1)
+    assert thread.stopping
 
 
 async def test_proxy_loop_stopping_sync(caplog):

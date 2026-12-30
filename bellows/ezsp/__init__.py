@@ -228,7 +228,10 @@ class EZSP:
     async def disconnect(self):
         self.stop_ezsp()
         if self._gw:
-            await self._gw.disconnect()
+            # The gateway's event loop only stops once its connection is lost: there is
+            # nothing left to close then
+            with contextlib.suppress(ConnectionError):
+                await self._gw.disconnect()
             self._gw = None
 
     async def _command(self, name: str, *args: Any, **kwargs: Any) -> Any:

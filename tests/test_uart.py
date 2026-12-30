@@ -68,6 +68,9 @@ async def test_connect_threaded(monkeypatch):
     threads = [t for t in threading.enumerate() if "bellows" in t.name]
     assert len(threads) == 0
 
+    # The proxy has to know its thread, to see that it is stopping
+    assert gw._loop_thread.stopping
+
 
 async def test_connect_threaded_failure(monkeypatch):
     appmock = MagicMock()

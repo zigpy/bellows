@@ -81,6 +81,23 @@ async def test_disconnect(ezsp_f):
     assert len(gw_disconnect.mock_calls) == 1
 
 
+async def test_disconnect_connection_lost(ezsp_f):
+    """There is nothing left to close when the gateway's event loop is already gone."""
+    ezsp_f._gw.disconnect = AsyncMock(side_effect=ConnectionResetError())
+    await ezsp_f.disconnect()
+    assert ezsp_f._gw is None
+
+
+async def test_reset_connection_lost(ezsp_f):
+    """EZSP is not running after a reset that was never sent."""
+    ezsp_f._gw.reset = AsyncMock(side_effect=ConnectionResetError())
+
+    with pytest.raises(ConnectionResetError):
+        await ezsp_f.reset()
+
+    assert not ezsp_f.is_ezsp_running
+
+
 def test_attr(ezsp_f):
     m = ezsp_f.getValue
     assert isinstance(m, functools.partial)
