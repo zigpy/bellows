@@ -3,14 +3,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 
-import voluptuous as vol
-from zigpy.exceptions import NetworkNotFormed
-import zigpy.state
-
-import bellows.config
 import bellows.types as t
 
-from . import commands, config
+from . import commands
 from ..v13 import EZSPv13
 
 NULL_NODE_ID = 0xFFFF
@@ -21,10 +16,6 @@ class EZSPv14(EZSPv13):
 
     VERSION = 14
     COMMANDS = commands.COMMANDS
-    SCHEMAS = {
-        bellows.config.CONF_EZSP_CONFIG: vol.Schema(config.EZSP_SCHEMA),
-        bellows.config.CONF_EZSP_POLICIES: vol.Schema(config.EZSP_POLICIES_SCH),
-    }
 
     async def read_address_table(self) -> AsyncGenerator[tuple[t.NWK, t.EUI64]]:
         (status, addr_table_size) = await self.getConfigurationValue(
@@ -45,49 +36,11 @@ class EZSPv14(EZSPv13):
 
             yield nwk, eui64
 
-    async def get_network_key(self) -> zigpy.state.Key:
-        status, network_key_data, _ = await self.exportKey(
-            context=t.SecurityManagerContextV13(
-                core_key_type=t.SecurityManagerKeyType.NETWORK,
-                key_index=0,
-                derived_type=t.SecurityManagerDerivedKeyTypeV13.NONE,
-                eui64=t.EUI64.convert("00:00:00:00:00:00:00:00"),
-                multi_network_index=0,
-                flags=t.SecurityManagerContextFlags.NONE,
-                psa_key_alg_permission=0,
-            )
-        )
-
+    async def _export_key(self, key_type: t.SecurityManagerKeyType) -> t.KeyData:
+        status, key, _ = await self.exportKey(context=self._key_context(key_type))
         assert status == t.sl_Status.OK
 
-        (status, network_key_info) = await self.getNetworkKeyInfo()
-        assert status == t.sl_Status.OK
-
-        if not network_key_info.network_key_set:
-            raise NetworkNotFormed("Network key is not set")
-
-        return zigpy.state.Key(
-            key=network_key_data,
-            tx_counter=network_key_info.network_key_frame_counter,
-            seq=network_key_info.network_key_sequence_number,
-        )
-
-    async def get_tc_link_key(self) -> zigpy.state.Key:
-        status, tc_link_key_data, _ = await self.exportKey(
-            context=t.SecurityManagerContextV13(
-                core_key_type=t.SecurityManagerKeyType.TC_LINK,
-                key_index=0,
-                derived_type=t.SecurityManagerDerivedKeyTypeV13.NONE,
-                eui64=t.EUI64.convert("00:00:00:00:00:00:00:00"),
-                multi_network_index=0,
-                flags=t.SecurityManagerContextFlags.NONE,
-                psa_key_alg_permission=0,
-            )
-        )
-
-        assert status == t.sl_Status.OK
-
-        return zigpy.state.Key(key=tc_link_key_data)
+        return key
 
     async def leave_network(
         self,

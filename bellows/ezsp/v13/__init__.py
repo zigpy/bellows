@@ -4,14 +4,12 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Iterable
 import logging
 
-import voluptuous as vol
 from zigpy.exceptions import NetworkNotFormed
 import zigpy.state
 
-import bellows.config
 import bellows.types as t
 
-from . import commands, config
+from . import commands
 from ..v12 import EZSPv12
 
 LOGGER = logging.getLogger(__name__)
@@ -22,10 +20,6 @@ class EZSPv13(EZSPv12):
 
     VERSION = 13
     COMMANDS = commands.COMMANDS
-    SCHEMAS = {
-        bellows.config.CONF_EZSP_CONFIG: vol.Schema(config.EZSP_SCHEMA),
-        bellows.config.CONF_EZSP_POLICIES: vol.Schema(config.EZSP_POLICIES_SCH),
-    }
 
     # TODO: does this command go in v12 or here?
     async def add_transient_link_key(
@@ -62,23 +56,31 @@ class EZSPv13(EZSPv12):
                 partner_ieee=eui64,
             )
 
-    async def get_network_key(self) -> zigpy.state.Key:
-        network_key_data, status = await self.exportKey(
-            context=t.SecurityManagerContextV13(
-                core_key_type=t.SecurityManagerKeyType.NETWORK,
-                key_index=0,
-                derived_type=t.SecurityManagerDerivedKeyTypeV13.NONE,
-                eui64=t.EUI64.convert("00:00:00:00:00:00:00:00"),
-                multi_network_index=0,
-                flags=t.SecurityManagerContextFlags.NONE,
-                psa_key_alg_permission=0,
-            )
+    async def _export_key(self, key_type: t.SecurityManagerKeyType) -> t.KeyData:
+        key, status = await self.exportKey(context=self._key_context(key_type))
+        assert status == t.sl_Status.OK
+
+        return key
+
+    @staticmethod
+    def _key_context(
+        key_type: t.SecurityManagerKeyType,
+    ) -> t.SecurityManagerContextV13:
+        return t.SecurityManagerContextV13(
+            core_key_type=key_type,
+            key_index=0,
+            derived_type=t.SecurityManagerDerivedKeyTypeV13.NONE,
+            eui64=t.EUI64.convert("00:00:00:00:00:00:00:00"),
+            multi_network_index=0,
+            flags=t.SecurityManagerContextFlags.NONE,
+            psa_key_alg_permission=0,
         )
 
-        assert t.sl_Status.from_ember_status(status) == t.sl_Status.OK
+    async def get_network_key(self) -> zigpy.state.Key:
+        network_key_data = await self._export_key(t.SecurityManagerKeyType.NETWORK)
 
         (status, network_key_info) = await self.getNetworkKeyInfo()
-        assert t.sl_Status.from_ember_status(status) == t.sl_Status.OK
+        assert status == t.sl_Status.OK
 
         if not network_key_info.network_key_set:
             raise NetworkNotFormed("Network key is not set")
@@ -90,21 +92,9 @@ class EZSPv13(EZSPv12):
         )
 
     async def get_tc_link_key(self) -> zigpy.state.Key:
-        tc_link_key_data, status = await self.exportKey(
-            context=t.SecurityManagerContextV13(
-                core_key_type=t.SecurityManagerKeyType.TC_LINK,
-                key_index=0,
-                derived_type=t.SecurityManagerDerivedKeyTypeV13.NONE,
-                eui64=t.EUI64.convert("00:00:00:00:00:00:00:00"),
-                multi_network_index=0,
-                flags=t.SecurityManagerContextFlags.NONE,
-                psa_key_alg_permission=0,
-            )
+        return zigpy.state.Key(
+            key=await self._export_key(t.SecurityManagerKeyType.TC_LINK)
         )
-
-        assert t.sl_Status.from_ember_status(status) == t.sl_Status.OK
-
-        return zigpy.state.Key(key=tc_link_key_data)
 
     async def write_link_keys(self, keys: Iterable[zigpy.state.Key]) -> None:
         for index, key in enumerate(keys):
