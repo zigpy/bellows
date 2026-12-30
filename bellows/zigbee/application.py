@@ -53,6 +53,11 @@ import bellows.zigbee.util as util
 
 MESSAGE_SEND_TIMEOUT_MAINS = 3
 MESSAGE_SEND_TIMEOUT_BATTERY = 8
+# With `APS_OPTION_RETRY`, EmberZNet makes up to three transmissions: 1.6 s per
+# attempt for normal destinations (~4.8 s), plus `CONFIG_INDIRECT_TRANSMISSION_TIMEOUT`
+# (7.68 s) per attempt for sleepy children or extended-timeout destinations (~27.84 s).
+MESSAGE_SEND_TIMEOUT_MAINS_RETRY = 8
+MESSAGE_SEND_TIMEOUT_BATTERY_RETRY = 30
 
 COUNTER_EZSP_BUFFERS = "EZSP_FREE_BUFFERS"
 COUNTER_NWK_CONFLICTS = "nwk_conflicts"
@@ -1154,6 +1159,21 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         self._check_status(status)
         self._packet_capture_channel = channel
 
+    @staticmethod
+    def _get_message_send_timeout(*, extended_timeout: bool, aps_retry: bool) -> float:
+        if aps_retry:
+            return (
+                MESSAGE_SEND_TIMEOUT_BATTERY_RETRY
+                if extended_timeout
+                else MESSAGE_SEND_TIMEOUT_MAINS_RETRY
+            )
+
+        return (
+            MESSAGE_SEND_TIMEOUT_BATTERY
+            if extended_timeout
+            else MESSAGE_SEND_TIMEOUT_MAINS
+        )
+
     async def send_packet(self, packet: zigpy.types.ZigbeePacket) -> None:
         if not self.is_controller_running:
             raise ControllerError("ApplicationController is not running")
@@ -1354,9 +1374,12 @@ class ControllerApplication(zigpy.application.ControllerApplication):
 
                 # Wait for `messageSentHandler` message
                 async with asyncio_timeout(
-                    MESSAGE_SEND_TIMEOUT_MAINS
-                    if not packet.extended_timeout
-                    else MESSAGE_SEND_TIMEOUT_BATTERY
+                    self._get_message_send_timeout(
+                        extended_timeout=packet.extended_timeout,
+                        aps_retry=(
+                            t.EmberApsOption.APS_OPTION_RETRY in aps_frame.options
+                        ),
+                    )
                 ):
                     send_status, _ = await future
 
