@@ -1080,6 +1080,22 @@ async def test_config_initialize_husbzb1():
     assert ezsp.setConfigurationValue.mock_calls == expected_calls
 
 
+async def test_config_packet_buffers_set_last():
+    """Older NCPs give all of their remaining memory to the packet buffers."""
+
+    ezsp = await make_connected_ezsp(version=4)
+
+    ezsp.getConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS, 0))
+    ezsp.setConfigurationValue = AsyncMock(return_value=(t.EzspStatus.SUCCESS,))
+
+    # This option has no default
+    await ezsp.write_config({"CONFIG_ROUTE_TABLE_SIZE": 32})
+
+    config_ids = [c.kwargs["configId"] for c in ezsp.setConfigurationValue.mock_calls]
+    assert t.EzspConfigId.CONFIG_ROUTE_TABLE_SIZE in config_ids
+    assert config_ids[-1] == t.EzspConfigId.CONFIG_PACKET_BUFFER_COUNT
+
+
 @pytest.mark.parametrize("version", EZSP._BY_VERSION)
 async def test_config_initialize(version: int, caplog):
     """Test config initialization for all protocol versions."""
