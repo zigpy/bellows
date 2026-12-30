@@ -298,8 +298,9 @@ class ControllerApplication(zigpy.application.ControllerApplication):
             except KeyError:
                 pass
             else:
-                if 1 in db_device.endpoints:
-                    group_membership = db_device.endpoints[1].member_of
+                group_membership = {
+                    ep.endpoint_id: ep.member_of for ep in db_device.non_zdo_endpoints
+                }
 
         ezsp_device = zigpy.device.Device(
             application=self,
@@ -319,7 +320,10 @@ class ControllerApplication(zigpy.application.ControllerApplication):
         await ezsp_device.schedule_initialize()
 
         if FirmwareFeatures.MEMBER_OF_ALL_GROUPS not in self._ezsp._xncp_features:
-            ezsp_device.endpoints[1].member_of.update(group_membership)
+            for ep_id, member_of in group_membership.items():
+                if ep_id in ezsp_device.endpoints:
+                    ezsp_device.endpoints[ep_id].member_of.update(member_of)
+
             self._multicast = bellows.multicast.Multicast(ezsp)
             await self._multicast.startup(ezsp_device)
 

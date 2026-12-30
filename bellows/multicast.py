@@ -117,7 +117,7 @@ class Multicast:
             LOGGER.debug(
                 "Couldn't find MulticastTableEntry for %s multicast_id", group_id
             )
-            return t.sl_Status.INVALID_INDEX
+            return t.sl_Status.NOT_FOUND
 
         status, _entry = await self._set_multicast_entry(
             idx=idx,
