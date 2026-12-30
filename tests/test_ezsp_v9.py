@@ -2,6 +2,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+import bellows.ezsp
 import bellows.ezsp.v9
 import bellows.types as t
 
@@ -29,6 +30,22 @@ def test_ezsp_frame_rx(ezsp_f):
     assert ezsp_f._handle_callback.call_count == 1
     assert ezsp_f._handle_callback.call_args[0][0] == "version"
     assert ezsp_f._handle_callback.call_args[0][1] == [0x01, 0x02, 0x1234]
+
+
+@pytest.mark.parametrize("version", bellows.ezsp.EZSP._BY_VERSION)
+def test_start_scan_rx_schema(version: int) -> None:
+    """`startScan` returns a 4-byte `sl_status_t` on v9 and newer."""
+    if version >= 9:
+        data, expected = b"\x17\x00\x00\x00", t.sl_Status.NOT_JOINED
+    else:
+        data, expected = b"\x93", t.EmberStatus.NOT_JOINED
+
+    _, _, rx_schema = bellows.ezsp.EZSP._BY_VERSION[version].COMMANDS["startScan"]
+    result, rest = t.deserialize_dict(data, rx_schema)
+
+    assert rest == b""
+    assert result == {"status": expected}
+    assert type(result["status"]) is type(expected)
 
 
 async def test_write_child_data(ezsp_f) -> None:

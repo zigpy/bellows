@@ -2892,12 +2892,12 @@ class SecurityManagerDerivedKeyTypeV13(basic.enum16):
     # Perform the Key-Load-Key hash.
     KEY_LOAD_KEY = 2
     # Perform the Verify Key hash.
-    VERIFY_KEY = 3
+    VERIFY_KEY = 4
     # Perform a simple AES hash of the key for TC backup.
-    TC_SWAP_OUT_KEY = 4
+    TC_SWAP_OUT_KEY = 8
     # For a TC using hashed link keys, hashed the root key against the supplied EUI in
     # context.
-    TC_HASHED_LINK_KEY = 5
+    TC_HASHED_LINK_KEY = 16
 
 
 class SourceRouteDiscoveryMode(basic.enum8):

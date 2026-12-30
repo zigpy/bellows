@@ -124,11 +124,15 @@ class EmberTransientKeyDataV8(EzspStruct):
     eui64: named.EUI64
     # The key data structure matching the transient key.
     keyData: named.KeyData
+    # The incoming frame counter associated with this key.
+    incomingFrameCounter: basic.uint32_t
     # This bitmask indicates whether various fields in the structure contain valid data.
     bitmask: named.EmberKeyStructBitmask
     # The number of seconds remaining before the key is automatically timed out of the
     # transient key table.
     remainingTimeSeconds: basic.uint16_t
+    # The index of the network the key belongs to.
+    networkIndex: basic.uint8_t
 
 
 class EmberAesMmoHashContext(EzspStruct):
@@ -566,10 +570,12 @@ class EmberDutyCycleLimits(EzspStruct):
     suspLimit = 250 (2.5%), critThresh = 180 (1.8%), limitThresh 100 (1.00%).
     """
 
-    # The vendor identifier field shall contain the vendor identifier of the node.
-    vendorId: basic.uint16_t
-    # The vendor string field shall contain the vendor string of the node.
-    vendorString: basic.FixedList[basic.uint8_t, 7]
+    # The limited threshold, in hundredths of a percent.
+    limitThresh: basic.uint16_t
+    # The critical threshold, in hundredths of a percent.
+    critThresh: basic.uint16_t
+    # The suspended limit, in hundredths of a percent.
+    suspLimit: basic.uint16_t
 
 
 class EmberPerDeviceDutyCycle(EzspStruct):
@@ -602,18 +608,18 @@ class EmberBeaconData(EzspStruct):
     power: basic.int8s
     # The TC connectivity and long uptime from capacity field.
     parentPriority: basic.int8s
-    # The PAN ID of the received beacon.
-    panId: named.EmberPanId
-    # The extended PAN ID of the received beacon.
-    extendedPanId: named.ExtendedPanId
-    # The sender of the received beacon.
-    sender: named.EmberNodeId
     # Whether or not the beacon is enhanced.
     enhanced: named.Bool
     # Whether the beacon is advertising permit join.
     permitJoin: named.Bool
     # Whether the beacon is advertising capacity.
     hasCapacity: named.Bool
+    # The PAN ID of the received beacon.
+    panId: named.EmberPanId
+    # The sender of the received beacon.
+    sender: named.EmberNodeId
+    # The extended PAN ID of the received beacon.
+    extendedPanId: named.ExtendedPanId
 
 
 class EmberBeaconIterator(EzspStruct):
