@@ -80,10 +80,7 @@ def generate_random_sequence(length: int) -> bytes:
     for _i in range(length):
         output.append(rand)
 
-        if rand & 0b00000001 == 0:
-            rand = rand >> 1
-        else:
-            rand = (rand >> 1) ^ 0xB8
+        rand = rand >> 1 if rand & 0b00000001 == 0 else (rand >> 1) ^ 0xB8
 
     return output
 
